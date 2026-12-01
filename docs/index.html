@@ -1525,7 +1525,21 @@ const Input = {
   btns: {},              // name -> {x,y,r,label,id,down}
   pad: { jump: false, attack: false, crouch: false },
   safe: { l: 0, r: 0, t: 0, b: 0 },
+  // カメラの上下を逆にする（設定。ふつう＝指・マウス・右スティックを上へ動かすと 上を見る）
+  camInvY: store.getItem('koron-caminv') === '1',
+  // 遊んでいる間にタップできる小さな札（案内の「スキップ」など）。{id, x, y, w, h}
+  hot: [],
+  hotP: '',              // タップされた札の id（1 フレームだけ）
 };
+function setCamInvY(on) {
+  Input.camInvY = on;
+  try { store.setItem('koron-caminv', on ? '1' : '0'); } catch (e) { /* 保存できなくても遊べる */ }
+}
+// 札に当たったら、その id を返す
+function hitHot(x, y) {
+  for (const h of Input.hot) if (x >= h.x - 6 && x <= h.x + h.w + 6 && y >= h.y - 6 && y <= h.y + h.h + 6) return h.id;
+  return '';
+}
 
 const KEYMAP = {
   jump: ['Space', 'KeyK', 'KeyZ'],
@@ -1554,6 +1568,7 @@ window.addEventListener('keydown', (e) => {
   if (c === 'ArrowRight' || c === 'KeyD') Input.rightP = true;
   if (c === 'Enter' || c === 'Space' || c === 'KeyZ' || c === 'KeyK') Input.okP = true;
   if (c === 'Enter' || isKey(KEYMAP.jump, c)) Input.anyP = true;
+  if (c === 'Enter') Input.enterP = true; // 遊んでいる間は 案内のスキップ
   Sound.unlock();
 });
 window.addEventListener('keyup', (e) => Input.keys.delete(e.code));
@@ -1651,6 +1666,8 @@ hudCanvas.addEventListener('touchstart', (e) => {
   for (const t of e.changedTouches) {
     const x = t.clientX, y = t.clientY;
     if (!playing) { setTap(x, y); Input.anyP = true; continue; }
+    const hot = hitHot(x, y);
+    if (hot) { Input.hotP = hot; continue; }
     const b = hitBtn(x, y);
     if (b && Input.btns[b].id === null) {
       Input.btns[b].id = t.identifier;
@@ -1728,6 +1745,8 @@ let mouseDrag = null;
 hudCanvas.addEventListener('mousedown', (e) => {
   if (Input.touchMode && e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
   Sound.unlock();
+  const hot = hitHot(e.clientX, e.clientY);
+  if (hot && typeof Game !== 'undefined' && Game.state === 'play') { Input.hotP = hot; return; }
   mouseDrag = { x: e.clientX, y: e.clientY };
   setTap(e.clientX, e.clientY);
   Input.anyP = true;
@@ -1836,7 +1855,7 @@ function pollInput() {
 function clearPressed() {
   Input.jumpP = Input.attackP = Input.crouchP = Input.zoomP = Input.pauseP = Input.anyP = false;
   Input.upP = Input.downP = Input.leftP = Input.rightP = Input.okP = Input.backP = false;
-  Input.tapP = false; Input.camResetP = false;
+  Input.tapP = false; Input.camResetP = false; Input.hotP = ''; Input.enterP = false;
   Input.camDX = Input.camDY = 0;
   Input.zoomStep = 0;
 }
@@ -2451,6 +2470,14 @@ function playerReset(x, y, z, yaw) {
   P.safe = [x, y, z];
 }
 
+// 落ちたあと・たおれたあとに、安全な場所へ戻す。
+// 少し上（+0.2）から出すが、「安全な位置」は地面の高さのまま覚えておく
+//（すぐにまた落ちても、戻る高さが 0.2 ずつ上がっていかないように）
+function playerRespawn(x, y, z, yaw) {
+  playerReset(x, y + 0.2, z, yaw);
+  P.safe[1] = y;
+}
+
 function playerHurt(fromX, fromZ, dmg = 1) {
   if (P.inv > 0 || P.state === 'dead' || P.state === 'win') return;
   P.hp -= dmg;
@@ -2563,6 +2590,9 @@ function updatePlayer(dt) {
     P.vy -= PL.GRAV * 0.6 * dt;
     P.y += P.vy * dt;
     P.flip += dt * 6;
+    // 落ちてたおれたときに、どこまでも落ち続けないよう 雲の下で止める
+    const floor = World.killY - 6;
+    if (P.y < floor) { P.y = floor; P.vy = 0; }
     return;
   }
   if (P.state === 'win') {
@@ -2703,6 +2733,9 @@ function groundNormal(dt) {
     else if (P.slope < -0.05) target *= 1 + Math.min(0.2, -P.slope * 0.4);
     const want = Math.atan2(inp.ax, inp.az);
     const diff = angDiff(P.yaw, want);
+    // 止まっているときに後ろ・横へ入れたら、まずその場で向きを変える
+    //（向きを変えながら歩き出すと、手前へ入れたのに横へ大きくふくらんで見える）
+    if (P.speed < 1.5 && Math.abs(diff) > 1.2) target = 0;
     if (Math.abs(diff) > 2.3 && P.speed > 5.5 && !P.crouching) {
       // 急な切り返し：ブレーキ（スキッド）
       P.skidT = 0.32; P.skidYaw = want;
@@ -3095,16 +3128,21 @@ function updateCamera(dt) {
   const W = window.innerWidth, H = window.innerHeight;
   // タッチは画面の大きさに合わせる（横いっぱいなぞると約 1 周弱）
   const sens = Input.touchMode ? 6.5 / Math.max(W, H, 320) : 0.0055;
+  // 向き（プレイヤーの目線で確かめた）：
+  //   指・マウスを右へ動かす／E／右スティック右 → 右を向く（yaw が減る）
+  //   指・マウスを上へ動かす／右スティック上 → 上を見る（カメラが下がる＝pitch が減る）。
+  //   上下は設定（ポーズの「カメラの上下」）で逆にできる
+  const inv = Input.camInvY ? -1 : 1;
   let manual = false;
   if (Input.camDX || Input.camDY) {
     Cam.yaw -= Input.camDX * sens;
-    Cam.pitch += Input.camDY * sens * 0.75;
+    Cam.pitch += Input.camDY * sens * 0.75 * inv;
     manual = true;
   }
   if (Input.camKey) { Cam.yaw -= Input.camKey * dt * 2.6; manual = true; }
   if (Input.camRX || Input.camRY) {
     Cam.yaw -= Input.camRX * Math.abs(Input.camRX) * dt * 3.4;
-    Cam.pitch += Input.camRY * dt * 1.6;
+    Cam.pitch += Input.camRY * dt * 1.6 * inv;
     manual = true;
   }
   Cam.pitch = clamp(Cam.pitch, -0.12, 1.25);
@@ -4636,6 +4674,8 @@ function buildStage1(K) {
   void once; void onceStage;
   Level.acornSeed = { n: 50, id: 5, msg: 'どんぐり50こ！ スタート地点に ひかりの種が あらわれた！' };
   Level.arenaSeed = { id: 3, msg: '高台の敵を ぜんぶ たおした！ ひかりの種が あらわれた！' };
+  // チェックポイントの旗（77_checkpoint.js）：東の浮島・西の高台・えんとつ島
+  cpFlag(73.5, 7.5, 6); cpFlag(-50.5, 8, 4); cpFlag(5, 0, 40.5);
 
   // ================= 中央の島（はじまりの草原） =================
   island(0, 0, 28, 0, 10);
@@ -4924,6 +4964,8 @@ function buildStage2(K) {
   void onceStage;
   const S2 = Level.s2 = { windT: 0, gustOn: false, slab: null, broken: false, icicles: [], balls: [], lamps: [], crystals: [] };
   Level.arenaSeed = { id: 5, msg: 'ゆきだるんを ぜんぶ たおした！ ひかりの種が あらわれた！' };
+  // チェックポイントの旗（77_checkpoint.js）：つり橋のむこう・ゆきだるん広場・雪山のてっぺん・灯台の島
+  cpFlag(3, 0, -56); cpFlag(28, 1.2, 25); cpFlag(-53, 12, -14); cpFlag(58, 7, -21);
 
   // ---------- 色 ----------
   const SNOW = hex(0xf3f7ff), SNOW2 = hex(0xdde6f5), SNOWSH = hex(0xc9d3ea);
@@ -5540,6 +5582,8 @@ function buildStage3(K) {
     wheel: null, gond: [], gate: null, gtiles: [], gateOpen: false, gateT: 0, gateArmed: true,
     boss: null, inZone: false, floats: [],
   };
+  // チェックポイントの旗（77_checkpoint.js）：北の月の池・東の星座の島・西のキノコの崖
+  cpFlag(3, 0, -40); cpFlag(33, 0, 5); cpFlag(-34, 0, 3);
   Level.hud = drawStage3Hud;
   // 星くずの残り時間かボスの体力ゲージが出ている間だけ、HUD を毎フレーム描き直す
   Level.hudActive = () => {
@@ -7190,6 +7234,279 @@ function drawEntities() {
   void t;
 }
 
+// ===== 76_guide.js =====
+// はじめて遊ぶ人への案内（ステージ1の最初に、操作を1つずつ教える）と、つまずき対策のヒント
+//
+// 案内：移動 → ジャンプ → 3段ジャンプ → しゃがむ → ヒップドロップ → カメラ の順。
+//   できたら「できた！」を出して次へ。スキップできる（タッチ：札をタップ／キー：Enter／ポーズの項目）。
+//   1回終えたら（スキップしても）保存して、二度と出さない（タイトルの「きろくを けす」で また出る）。
+//   操作のしかたの文は、タッチ・キーボード・ゲームパッドで変える。
+// つまずき：同じ場所で何度も落ちたら、近くの看板のヒントを自動で出す。
+
+const GUIDE_KEY = 'koron-guide';
+
+// 入力のしかた（文の出しわけ）
+function guideMode() {
+  if (Input.touchMode) return 'touch';
+  if (Input.padOn) return 'pad';
+  return 'key';
+}
+
+// 案内の段。text: {touch, key, pad}、done(dt): できたら true
+const GUIDE_STEPS = [
+  {
+    id: 'move',
+    text: { touch: '画面の左を なぞって 歩こう', key: 'WASD か 矢印キーで 歩こう', pad: '左スティックで 歩こう' },
+    done: (g) => g.walk > 5,
+  },
+  {
+    id: 'jump',
+    text: { touch: '「ジャンプ」ボタンで ジャンプ！', key: 'スペースで ジャンプ！', pad: 'A ボタンで ジャンプ！' },
+    done: () => P.state === 'air' && P.jumpN >= 1 && P.vy > 0,
+  },
+  {
+    id: 'triple',
+    text: { touch: '走りながら 着地のたびに ジャンプ → 3だんジャンプ！', key: '走りながら 着地のたびに スペース → 3だんジャンプ！', pad: '走りながら 着地のたびに A → 3だんジャンプ！' },
+    done: () => P.jumpN === 3 && P.state === 'air',
+  },
+  {
+    id: 'crouch',
+    text: { touch: '「しゃがむ」ボタンで しゃがもう', key: 'Shift で しゃがもう', pad: 'L・ZL・ZR で しゃがもう' },
+    done: (g) => g.crouchT > 0.25,
+  },
+  {
+    id: 'pound',
+    text: { touch: 'ジャンプして 空中で「しゃがむ」→ ヒップドロップ', key: 'ジャンプして 空中で Shift → ヒップドロップ', pad: 'ジャンプして 空中で しゃがむ → ヒップドロップ' },
+    done: () => P.state === 'pound',
+  },
+  {
+    id: 'camera',
+    text: { touch: '画面の右を なぞると カメラが まわるよ', key: 'マウスで ドラッグ か Q・E で カメラを まわそう', pad: '右スティックで カメラを まわそう' },
+    done: (g) => g.camTurn > 0.9,
+  },
+];
+
+const Guide = {
+  active: false,
+  step: 0,
+  t: 0,          // いまの段になってからの時間
+  okT: 0,        // 「できた！」を出している残り時間
+  endT: 0,       // さいごの「じゅんび OK！」の残り時間
+  walk: 0, crouchT: 0, camTurn: 0,
+  lastX: 0, lastZ: 0, lastYaw: 0,
+  box: { x: 0, y: 0, w: 0, h: 0, on: false }, // 画面の上の札の範囲（メッセージをこの下へずらす）
+  seen() { return store.getItem(GUIDE_KEY) === '1'; },
+  // ステージ1を はじめたときに呼ぶ
+  start(stageId) {
+    this.active = stageId === 0 && !this.seen();
+    this.step = 0; this.t = 0; this.okT = 0; this.endT = 0;
+    this.resetCount();
+  },
+  resetCount() {
+    this.walk = 0; this.crouchT = 0; this.camTurn = 0;
+    this.lastX = P.x; this.lastZ = P.z; this.lastYaw = Cam.yaw;
+  },
+  finish() {
+    this.active = false; this.endT = 0; this.okT = 0;
+    try { store.setItem(GUIDE_KEY, '1'); } catch (e) { /* 保存できなくても遊べる */ }
+  },
+  skip() {
+    if (!this.active) return;
+    Sound.play('cursor');
+    this.finish();
+    Game.toast('あんないを とばしました（ポーズの「そうさ説明」で いつでも見られる）', 3);
+  },
+  // 案内の札を出しているか
+  visible() { return this.active && Game.state === 'play' && !Game.help; },
+  update(dt) {
+    if (!this.active || Game.state !== 'play') return;
+    if (Input.enterP || Input.hotP === 'guideSkip') { this.skip(); return; }
+    if (this.endT > 0) {
+      this.endT -= dt;
+      if (this.endT <= 0) this.finish();
+      return;
+    }
+    if (this.okT > 0) {
+      this.okT -= dt;
+      if (this.okT <= 0) { this.step++; this.t = 0; this.resetCount(); if (this.step >= GUIDE_STEPS.length) this.endT = 2.6; }
+      return;
+    }
+    this.t += dt;
+    // 数える：歩いた長さ・しゃがんだ時間・手で回したカメラの角度
+    const dx = P.x - this.lastX, dz = P.z - this.lastZ;
+    if (P.grounded && inp.m > 0) this.walk += Math.min(1, Math.hypot(dx, dz));
+    this.lastX = P.x; this.lastZ = P.z;
+    this.crouchT = P.crouching ? this.crouchT + dt : 0;
+    if (Cam.manualT === 0) this.camTurn += Math.abs(angDiff(this.lastYaw, Cam.yaw)) + Math.abs(Input.camDY) * 0.004;
+    this.lastYaw = Cam.yaw;
+    const st = GUIDE_STEPS[this.step];
+    if (st && st.done(this)) {
+      this.okT = 0.8;
+      Sound.play('acorn');
+    }
+  },
+  // 札の文（ちがう文になったときだけ 画面を描き直すので、そのまま key にも使う）
+  label() {
+    if (this.endT > 0) return 'じゅんび OK！ ひかりの種を さがそう';
+    const st = GUIDE_STEPS[Math.min(this.step, GUIDE_STEPS.length - 1)];
+    return st.text[guideMode()] || st.text.key;
+  },
+  // 札の置き場所を決める（top: 種の表示の下）。Input.hot にスキップの札を入れる
+  layout(W, H, top, fs) {
+    const b = this.box;
+    Input.hot.length = 0;
+    if (!this.visible()) { b.on = false; return b; }
+    const touch = Input.touchMode;
+    const msg = this.label();
+    const f = fs;
+    const head = this.endT > 0 ? '' : (this.step + 1) + ' / ' + GUIDE_STEPS.length;
+    const skipTxt = this.endT > 0 ? '' : touch ? 'スキップ' : (guideMode() === 'pad' ? 'ポーズで スキップ' : 'Enter：スキップ');
+    const mw = measure(msg, f);
+    const hw = head ? measure(head, f * 0.75) + 14 : 0;
+    const sw = skipTxt ? measure(skipTxt, f * 0.72) + 22 : 0;
+    const maxW = Math.min(W - 24, 620);
+    b.w = Math.min(maxW, mw + hw + sw + 34);
+    b.h = f + 18;
+    b.x = W / 2 - b.w / 2; b.y = top;
+    b.on = true;
+    b.head = head; b.msg = msg; b.skip = skipTxt; b.hw = hw; b.sw = sw; b.f = f;
+    if (touch && skipTxt) Input.hot.push({ id: 'guideSkip', x: b.x + b.w - sw - 6, y: b.y + 3, w: sw, h: b.h - 6 });
+    return b;
+  },
+  key() {
+    const b = this.box;
+    return b.on ? (b.msg + ',' + b.skip + ',' + b.x + ',' + b.y + ',' + b.w + ',' + (this.okT > 0 ? 'ok' : '') + ',' + this.step) : '';
+  },
+  draw() {
+    const b = this.box;
+    if (!b.on) return;
+    const ok = this.okT > 0 || this.endT > 0;
+    panel(b.x, b.y, b.w, b.h, b.h / 2, ok ? 'rgba(220,255,225,.94)' : 'rgba(255,252,236,.93)', ok ? '#5ccf7a' : '#ffd166');
+    const cy = b.y + b.h / 2 + 1;
+    let x = b.x + 14;
+    if (b.head) { txt(b.head, x, cy, b.f * 0.75, '#ff9f1c', 'left', null); x += b.hw; }
+    const msgW = b.x + b.w - (b.sw ? b.sw + 12 : 14) - x;
+    txtFit(this.okT > 0 ? 'できた！' : b.msg, x + msgW / 2, cy, b.f, msgW, ok ? '#1f7a3a' : '#2c3e70', 'center', null);
+    if (b.sw) {
+      const sx = b.x + b.w - b.sw - 6, sy = b.y + 4, sh = b.h - 8;
+      if (Input.touchMode) panel(sx, sy, b.sw, sh, sh / 2, 'rgba(44,62,112,.14)', 'rgba(44,62,112,.35)');
+      txt(b.skip, sx + b.sw / 2, cy, b.f * 0.72, '#5b6b94', 'center', null);
+    }
+  },
+};
+
+// ---------------- つまずき対策 ----------------
+// 同じ場所（落ちる前に立っていた所）で 3回 落ちたら、近くの看板のヒントを出す
+const Stumble = {
+  falls: [],
+  reset() { this.falls.length = 0; },
+  onFall(x, y, z) {
+    const now = Game.playTime;
+    this.falls.push({ x, y, z, t: now });
+    // 3分より前のものは忘れる
+    while (this.falls.length && now - this.falls[0].t > 180) this.falls.shift();
+    let n = 0;
+    for (const f of this.falls) if (Math.hypot(f.x - x, f.z - z) < 9 && Math.abs(f.y - y) < 5) n++;
+    if (n < 3) return false;
+    // 近くの看板（高さも近いもの）
+    let best = null, bd = 32;
+    for (const sg of Level.signs) {
+      const d = Math.hypot(sg.x - x, sg.z - z) + Math.abs(sg.y - y) * 2;
+      if (d < bd) { bd = d; best = sg; }
+    }
+    if (best) {
+      Game.toast('ヒント：' + best.lines[0], 6);
+      if (best.lines[1]) Game.toast(best.lines[1], 6);
+    } else {
+      Game.toast('ヒント：カメラを まわして 足場の かげを 見ながら 跳ぼう', 6);
+    }
+    // 出したら数えなおす（また3回落ちたら もう一度出す）
+    for (let i = this.falls.length - 1; i >= 0; i--) {
+      const f = this.falls[i];
+      if (Math.hypot(f.x - x, f.z - z) < 9 && Math.abs(f.y - y) < 5) this.falls.splice(i, 1);
+    }
+    return true;
+  },
+};
+
+// ===== 77_checkpoint.js =====
+// チェックポイント（旗）：さわると、たおれたときに ここから つづけられる
+//   ステージの build の中で cpFlag(x, y, z) と書くと置ける（y は立つ地面の高さ）。
+//   たおれて「つづける」を選ぶと、いちばん最後に さわった旗、または最後に取った種の場所から 再開する。
+//   旗は さわる前は青白、さわると だいだい色に光る。見た目はこのファイルで作る（60_models.js は使わない）
+
+const CP_OFF = [0.62, 0.72, 0.9], CP_ON = [1, 0.62, 0.2];
+
+// 旗を置く（ステージの build から呼ぶ）。ステージを作り直したら 前の旗は消える
+function cpFlag(x, y, z) {
+  if (Level._cpWorld !== World.solids) { Level._cpWorld = World.solids; Level.checkpoints = []; }
+  Level.checkpoints.push({ x, y, z, on: false, t: Level.checkpoints.length * 1.7, pop: 0 });
+}
+// 旗のない ステージを作ったときにも、前のステージの旗が残らないようにする
+function cpList() {
+  if (Level._cpWorld !== World.solids) { Level._cpWorld = World.solids; Level.checkpoints = []; }
+  return Level.checkpoints;
+}
+
+// 再開する場所（Game.respawn）を覚える。kind: 'flag' | 'seed'
+function setRespawn(kind, x, y, z, yaw) {
+  Game.respawn = { kind, x, y, z, yaw };
+}
+
+function updateCheckpoints(dt) {
+  const list = cpList();
+  const alive = P.state !== 'dead' && P.state !== 'win';
+  for (const c of list) {
+    c.t += dt;
+    c.pop = Math.max(0, c.pop - dt * 2);
+    if (c.on || !alive) continue;
+    if (Math.hypot(P.x - c.x, P.z - c.z) < 1.5 && P.y > c.y - 0.5 && P.y < c.y + 2.6) {
+      for (const q of list) q.on = false;
+      c.on = true; c.pop = 1;
+      // 旗の根元（地面の高さ）から、いま向いている向きで再開する
+      setRespawn('flag', c.x, c.y, c.z, P.yaw);
+      Sound.play('heart');
+      Fx.burst(c.x, c.y + 2.3, c.z, [1, 0.75, 0.35], 14, 4);
+      Game.toast('はたに タッチ！ たおれても ここから つづけられる', 3);
+    }
+  }
+}
+
+// 見た目（はじめて描くときに作る）
+const CPModels = { pole: null, cloth: null };
+function buildCheckpointModels() {
+  const g = new Geo();
+  g.cyl(T(0, 0, 0, 0.42, 0.18, 0.42), (p, n) => (n[1] > 0.5 ? hex(0xcfd6e2) : hex(0x8f9ab0)), 12);  // 台の石
+  g.cyl(T(0, 0.18, 0, 0.06, 2.55, 0.06), hex(0xf4f1ea), 8);                                      // さお
+  g.sphere(T(0, 2.78, 0, 0.13, 0.13, 0.13), hex(0xffd166), 8, 6);                                // てっぺんの玉
+  CPModels.pole = g.mesh();
+  CPModels.cloth = new Geo().box(T(0, 0, 0, 1, 1, 1), WHITE).mesh();
+}
+
+function drawCheckpoints() {
+  const list = cpList();
+  if (!list.length) return;
+  if (!CPModels.pole) buildCheckpointModels();
+  const tint = Level.tint || WHITE;
+  // 布は いつも画面の横向きに広げる（真横から見て 線になって見えなくならないように）
+  const cr = R.camRight || [1, 0, 0];
+  const rl = Math.hypot(cr[0], cr[2]) || 1, rx = cr[0] / rl, rz = cr[2] / rl;
+  const ry = Math.atan2(-rz, rx);
+  for (const c of list) {
+    const s = 1 + c.pop * 0.25;
+    drawMesh(CPModels.pole, T(c.x, c.y, c.z, s, s, s), tint);
+    // 三角の布：細い帯を 先へいくほど 低くして 波打たせる
+    const n = 5, len = 1.05, col = c.on ? CP_ON : CP_OFF;
+    for (let i = 0; i < n; i++) {
+      const u = (i + 0.5) / n;
+      const wave = Math.sin(c.t * (c.on ? 6 : 3.5) - i * 0.9) * 0.14 * u;
+      const d = 0.07 + u * len;
+      drawMesh(CPModels.cloth, T(c.x + rx * d - rz * wave, c.y + 2.35 * s, c.z + rz * d + rx * wave, len / n * 1.04, 0.62 * (1 - u * 0.8), 0.04, ry + Math.sin(c.t * 4 - i * 0.9) * 0.25), col, c.on ? 0.35 : 0.05);
+    }
+    drawShadow(c.x, c.y, c.z, 0.5, 0.25);
+  }
+}
+
 // ===== 80_dress.js =====
 // きせかえ屋さんと、どんぐりの貯金
 // ・遊んで取ったどんぐりは、ステージを出るとき（クリア・ステージ選びへ・タイトルへ・はじめから）に貯金に入る（bankAcorns）
@@ -8044,7 +8361,7 @@ const Save = {
   },
   clear() {
     this.data = { v: 1, stages: {} };
-    try { store.removeItem(this.KEY); store.removeItem('koron-best'); } catch (e) { /* なにもしない */ }
+    try { store.removeItem(this.KEY); store.removeItem('koron-best'); store.removeItem(GUIDE_KEY); } catch (e) { /* なにもしない */ }
   },
 };
 Save.load();
@@ -8073,6 +8390,7 @@ const Game = {
   heartShake: 0, shownHp: 3,
   newRecord: false,
   portraitHintT: 0,
+  respawn: null,    // たおれたときに再開する場所（旗・最後に取った種。77_checkpoint.js）。null ならスタート地点
 
   newGame(id) {
     if (id !== undefined) this.stageId = id;
@@ -8086,6 +8404,9 @@ const Game = {
     camReset();
     this.state = 'play'; this.stT = 0; this.help = false;
     this.toasts.length = 0;
+    this.respawn = null;
+    Stumble.reset();
+    Guide.start(this.stageId);
     this.toast(Level.stage.name + '　ひかりの種を ' + Level.seedTotal + ' こ 集めよう！', 4);
     const had = Save.count(this.stageId);
     if (had > 0 && had < Level.seedTotal) this.toast('うすい種は とったことがある種（のこり ' + (Level.seedTotal - had) + ' こ）', 4);
@@ -8110,6 +8431,8 @@ const Game = {
     Sound.setDuck(0.15);
     Fx.burst(s.x, s.y + 0.7, s.z, [0.7, 1, 0.95], 30, 8);
     P.hp = P.maxHp;
+    // たおれたら ここ（種を取る前に最後に立っていた所）から つづけられる
+    setRespawn('seed', P.safe[0], P.safe[1], P.safe[2], P.yaw);
     // 空中のわざの途中で取っても、演出のあとに続きが残らないようにする
     P.vy = 0; P.speed = 0; P.vx = P.vz = 0;
     P.flip = 0; P.sideFlip = false; P.dive = false; P.longJump = false;
@@ -8139,8 +8462,10 @@ const Game = {
     Sound.play('fall');
     P.hp -= 1;
     this.hurtFlash = 1;
+    // 同じ場所で何度も落ちたら、近くの看板のヒントを出す（76_guide.js）
+    Stumble.onFall(P.safe[0], P.safe[1], P.safe[2]);
     if (P.hp <= 0) { playerDie(); return; }
-    playerReset(P.safe[0], P.safe[1] + 0.2, P.safe[2], P.yaw);
+    playerRespawn(P.safe[0], P.safe[1], P.safe[2], P.yaw);
     P.inv = 2;
     camReset();
     this.toast('落っこちた！', 1.6);
@@ -8180,12 +8505,13 @@ const MENUS = {
     { id: 'sfx', label: () => 'こうかおん：' + onOff(Sound.sfxOn) },
     { id: 'bgm', label: () => 'BGM：' + onOff(Sound.bgmOn) },
     { id: 'quality', label: () => 'がしつ：' + Perf.label() },
+    { id: 'invy', label: () => 'カメラの上下：' + (Input.camInvY ? 'はんてん' : 'ふつう') },
     { id: 'help', label: () => 'そうさ説明' },
     { id: 'select', label: () => 'ステージを えらぶ' },
     { id: 'title', label: () => 'タイトルへ' },
   ],
   dead: [
-    { id: 'retry', label: () => 'スタート地点から つづける', big: true },
+    { id: 'retry', label: () => (!Game.respawn ? 'スタート地点から つづける' : Game.respawn.kind === 'flag' ? 'はたの所から つづける' : '種を取った所から つづける'), big: true },
     { id: 'select', label: () => 'ステージを えらぶ' },
     { id: 'title', label: () => 'タイトルへ' },
   ],
@@ -8195,9 +8521,12 @@ const MENUS = {
     { id: 'title', label: () => 'タイトルへ' },
   ],
 };
+// ポーズの項目（案内を出している間は「あんないを とばす」を足す）
+const PAUSE_GUIDE = [{ id: 'guideSkip', label: () => 'あんないを とばす' }].concat(MENUS.pause);
+function pauseItems() { return Guide.active ? PAUSE_GUIDE : MENUS.pause; }
 // 画面に描いたボタンの位置（タップ判定用。毎フレーム中身だけ書きかえる）
 const menuRects = [];
-for (let i = 0; i < 8; i++) menuRects.push({ x: 0, y: 0, w: 0, h: 0, on: false });
+for (let i = 0; i < 12; i++) menuRects.push({ x: 0, y: 0, w: 0, h: 0, on: false });
 
 // メニュー操作。決まったら項目の id を返す
 function menuInput(items) {
@@ -8222,6 +8551,7 @@ function menuInput(items) {
 function goTitle() {
   bankAcorns();
   Cam.override = null;
+  Game.toasts.length = 0; // 前のプレイのメッセージを残さない
   Game.state = 'title'; Game.stT = 0; Game.menuSel = 0; Game.help = false;
   showStage(0);
   Sound.setDuck(1);
@@ -8230,6 +8560,7 @@ function goTitle() {
 function goSelect(sel) {
   bankAcorns();
   Cam.override = null;
+  Game.toasts.length = 0; // 前のプレイのメッセージを残さない
   Game.state = 'select'; Game.stT = 0; Game.help = false;
   Game.menuSel = clamp(sel === undefined ? Game.stageId : sel, 0, STAGES.length - 1);
   showStage(Game.menuSel);
@@ -8241,10 +8572,12 @@ function showStage(id) {
   if (typeof Music !== 'undefined' && Music.setStyle) Music.setStyle(Level.stage.music);
 }
 
+// たおれたあとに つづける：最後にさわった旗・最後に取った種の場所（なければスタート地点）から
 function respawnAtStart() {
   P.hp = P.maxHp;
-  const s = Level.start;
-  playerReset(s.x, s.y, s.z, s.yaw);
+  const r = Game.respawn;
+  if (r) playerRespawn(r.x, r.y, r.z, r.yaw);
+  else { const s = Level.start; playerReset(s.x, s.y, s.z, s.yaw); }
   P.inv = 1.5;
   camReset();
   Game.state = 'play';
@@ -8316,8 +8649,10 @@ function update(dt) {
   }
   if (Game.state === 'pause') {
     if (Input.pauseP || Input.backP) { Game.state = 'play'; Sound.setDuck(1); Sound.play('pause'); return; }
-    const id = menuInput(MENUS.pause);
+    const id = menuInput(pauseItems());
     if (id === 'resume') { Game.state = 'play'; Sound.setDuck(1); }
+    else if (id === 'guideSkip') { Guide.skip(); Game.menuSel = 0; }
+    else if (id === 'invy') setCamInvY(!Input.camInvY);
     else if (id === 'restart') Game.newGame();
     else if (id === 'sfx') Sound.setSfx(!Sound.sfxOn);
     else if (id === 'bgm') Sound.setBgm(!Sound.bgmOn);
@@ -8339,7 +8674,9 @@ function update(dt) {
     updateLevel(dt);
     updatePlayer(dt);
     updateEntities(dt);
+    updateCheckpoints(dt);
     updateCamera(dt);
+    Guide.update(dt);
   } else if (Game.state === 'seed' || Game.state === 'clear') {
     updatePlayer(dt);
     // 種を取った演出：カメラが正面にゆっくり回り込む
@@ -8422,6 +8759,7 @@ function render() {
   // カメラが主人公にくっつくほど近いとき（壁ぎわ）は、体の内側が映らないように描かない
   if (Game.state !== 'title' && (Cam.shown > 0.9 || Cam.override)) drawPlayer();
   drawEntities();
+  drawCheckpoints();
   // 半透明もの（影・粒）
   setBlend(true);
   gl.enable(gl.POLYGON_OFFSET_FILL);
@@ -8573,11 +8911,17 @@ function drawSeedIcon(x, y, s, on, glow) {
 function drawMenu(items, cx, top, W, H) {
   const small = Math.min(W, H) < 500;
   const bw = clamp(W * 0.6, 220, 340);
+  // 画面の下にはみ出すときは、ボタンを少し低く・すき間をせまくする
+  let gap = small ? 8 : 10, k = 1;
+  let total = 0;
+  for (const it of items) total += (it.big ? (small ? 46 : 54) : (small ? 36 : 42)) + gap;
+  const room = H - Input.safe.b - 6 - top;
+  if (total > room && room > 0) { k = Math.max(0.72, room / total); gap = Math.max(4, gap * k); }
   let y = top;
   for (let i = 0; i < menuRects.length; i++) menuRects[i].on = false;
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
-    const bh = it.big ? (small ? 46 : 54) : (small ? 36 : 42);
+    const bh = (it.big ? (small ? 46 : 54) : (small ? 36 : 42)) * k;
     const sel = i === Game.menuSel;
     const x = cx - bw / 2;
     const pop = sel ? 1 + Math.sin(Game.time * 6) * 0.015 : 1;
@@ -8589,7 +8933,7 @@ function drawMenu(items, cx, top, W, H) {
     if (sel && !Input.touchMode) txt('▶', x - 16, y + bh / 2 + 1, small ? 14 : 17, '#ffd166', 'center');
     const r = menuRects[i];
     r.x = x; r.y = y; r.w = bw; r.h = bh; r.on = true;
-    y += bh + (small ? 8 : 10);
+    y += bh + gap;
   }
   return y;
 }
@@ -8873,10 +9217,13 @@ function drawHud() {
       if (Input.touchMode) hudTouchLayout();
       // 区画にしていない物（メッセージ・赤いふち・縦向きの案内・画面の大きさ）
       rest = W + 'x' + H + '@' + hudDpr + '|' + S.l + ',' + S.t + ',' + S.r + ',' + S.b + '|' + Input.touchMode + '|' + Game.hurtFlash;
+      const gb = guideLayout(W, H, lay, fs);
+      if (gb.on) { hudOtherAdd(gb.x - 2, gb.y - 2, gb.w + 4, gb.h + 4); rest += '|G' + Guide.key(); }
+      const ty0 = toastY0(H, lay.portrait, fs);
       for (let i = 0; i < Game.toasts.length; i++) {
         const t = Game.toasts[i];
         const a = Math.min(1, t.t * 5, (t.dur - t.t) * 2);
-        const yy = (lay.portrait ? H * 0.3 : H * 0.22) + i * (fs + 20) - (1 - Math.min(1, t.t * 5)) * 10;
+        const yy = ty0 + i * (fs + 20) - (1 - Math.min(1, t.t * 5)) * 10;
         const tw = Math.min(measure(t.msg, fs + 1), W - 40);
         hudOtherAdd(W / 2 - tw / 2 - 18, yy - (fs + 12) / 2 - 3, tw + 36, fs + 18);
         rest += '|' + t.msg + ',' + a + ',' + yy;
@@ -8911,6 +9258,17 @@ function drawHud() {
   hudCommit();
   hudTime(t0);
 }
+// 案内の札の場所：種の表示の下
+function guideLayout(W, H, lay, fs) {
+  return Guide.layout(W, H, lay.seedY + lay.hs + 14 + 6, fs);
+}
+// メッセージの1行目の高さ（案内の札が出ているときは その下）
+function toastY0(H, portrait, fs) {
+  let y = portrait ? H * 0.3 : H * 0.22;
+  const b = Guide.box;
+  if (b.on) y = Math.max(y, b.y + b.h + (fs + 12) / 2 + 8);
+  return y;
+}
 function hudTime(t0) {
   const ms = performance.now() - t0;
   HudStat.msSum += ms;
@@ -8939,10 +9297,13 @@ function drawHudAll(W, H, S, small, fs, lay) {
   // ---- メッセージ ----
   // 種ゲットの演出中は、見出しと重なるので出さない
   const showToast = Game.state === 'play';
+  // 案内の札（76_guide.js）。メッセージはその下に出す
+  if (guideLayout(W, H, lay, fs).on) Guide.draw();
+  const ty0 = toastY0(H, portrait, fs);
   for (let i = 0; showToast && i < Game.toasts.length; i++) {
     const t = Game.toasts[i];
     const a = Math.min(1, t.t * 5, (t.dur - t.t) * 2);
-    const yy = (portrait ? H * 0.3 : H * 0.22) + i * (fs + 20) - (1 - Math.min(1, t.t * 5)) * 10;
+    const yy = ty0 + i * (fs + 20) - (1 - Math.min(1, t.t * 5)) * 10;
     hud.globalAlpha = a;
     const tw = Math.min(measure(t.msg, fs + 1), W - 40);
     panel(W / 2 - tw / 2 - 16, yy - (fs + 12) / 2, tw + 32, fs + 12, (fs + 12) / 2, 'rgba(255,255,255,.88)', null);
@@ -8973,7 +9334,7 @@ function drawHudAll(W, H, S, small, fs, lay) {
     hud.fillStyle = 'rgba(20,30,60,.55)';
     hud.fillRect(0, 0, W, H);
     const land = W > H;
-    const items = MENUS.pause;
+    const items = pauseItems();
     const menuH = items.length * (small ? 44 : 52) + 10;
     if (land && W > 540) {
       // 横長：左に進み具合、右にメニュー
@@ -9244,7 +9605,7 @@ function boot() {
   Cam.eye[0] = 40; Cam.eye[1] = 20; Cam.eye[2] = 40;
   readSafeArea();
   // デバッグ用：KORON.step(秒) で入力を入れたまま時間を進められる（debug.manual=true のとき）
-  window.KORON = { Game, P, PL, Cam, Level, World, Input, R, Sound, Music, debug, step: stepGame, camReset, menuRects, Save, STAGES, goSelect, goTitle, buildLevelState };
+  window.KORON = { Game, P, PL, Cam, Level, World, Input, R, Sound, Music, debug, step: stepGame, camReset, menuRects, Save, STAGES, goSelect, goTitle, buildLevelState, Guide, Stumble, respawnAtStart };
   requestAnimationFrame(frame);
 }
 boot();

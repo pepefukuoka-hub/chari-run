@@ -31,7 +31,21 @@ const Input = {
   btns: {},              // name -> {x,y,r,label,id,down}
   pad: { jump: false, attack: false, crouch: false },
   safe: { l: 0, r: 0, t: 0, b: 0 },
+  // カメラの上下を逆にする（設定。ふつう＝指・マウス・右スティックを上へ動かすと 上を見る）
+  camInvY: store.getItem('koron-caminv') === '1',
+  // 遊んでいる間にタップできる小さな札（案内の「スキップ」など）。{id, x, y, w, h}
+  hot: [],
+  hotP: '',              // タップされた札の id（1 フレームだけ）
 };
+function setCamInvY(on) {
+  Input.camInvY = on;
+  try { store.setItem('koron-caminv', on ? '1' : '0'); } catch (e) { /* 保存できなくても遊べる */ }
+}
+// 札に当たったら、その id を返す
+function hitHot(x, y) {
+  for (const h of Input.hot) if (x >= h.x - 6 && x <= h.x + h.w + 6 && y >= h.y - 6 && y <= h.y + h.h + 6) return h.id;
+  return '';
+}
 
 const KEYMAP = {
   jump: ['Space', 'KeyK', 'KeyZ'],
@@ -60,6 +74,7 @@ window.addEventListener('keydown', (e) => {
   if (c === 'ArrowRight' || c === 'KeyD') Input.rightP = true;
   if (c === 'Enter' || c === 'Space' || c === 'KeyZ' || c === 'KeyK') Input.okP = true;
   if (c === 'Enter' || isKey(KEYMAP.jump, c)) Input.anyP = true;
+  if (c === 'Enter') Input.enterP = true; // 遊んでいる間は 案内のスキップ
   Sound.unlock();
 });
 window.addEventListener('keyup', (e) => Input.keys.delete(e.code));
@@ -157,6 +172,8 @@ hudCanvas.addEventListener('touchstart', (e) => {
   for (const t of e.changedTouches) {
     const x = t.clientX, y = t.clientY;
     if (!playing) { setTap(x, y); Input.anyP = true; continue; }
+    const hot = hitHot(x, y);
+    if (hot) { Input.hotP = hot; continue; }
     const b = hitBtn(x, y);
     if (b && Input.btns[b].id === null) {
       Input.btns[b].id = t.identifier;
@@ -234,6 +251,8 @@ let mouseDrag = null;
 hudCanvas.addEventListener('mousedown', (e) => {
   if (Input.touchMode && e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
   Sound.unlock();
+  const hot = hitHot(e.clientX, e.clientY);
+  if (hot && typeof Game !== 'undefined' && Game.state === 'play') { Input.hotP = hot; return; }
   mouseDrag = { x: e.clientX, y: e.clientY };
   setTap(e.clientX, e.clientY);
   Input.anyP = true;
@@ -342,7 +361,7 @@ function pollInput() {
 function clearPressed() {
   Input.jumpP = Input.attackP = Input.crouchP = Input.zoomP = Input.pauseP = Input.anyP = false;
   Input.upP = Input.downP = Input.leftP = Input.rightP = Input.okP = Input.backP = false;
-  Input.tapP = false; Input.camResetP = false;
+  Input.tapP = false; Input.camResetP = false; Input.hotP = ''; Input.enterP = false;
   Input.camDX = Input.camDY = 0;
   Input.zoomStep = 0;
 }

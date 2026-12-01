@@ -122,16 +122,21 @@ function updateCamera(dt) {
   const W = window.innerWidth, H = window.innerHeight;
   // タッチは画面の大きさに合わせる（横いっぱいなぞると約 1 周弱）
   const sens = Input.touchMode ? 6.5 / Math.max(W, H, 320) : 0.0055;
+  // 向き（プレイヤーの目線で確かめた）：
+  //   指・マウスを右へ動かす／E／右スティック右 → 右を向く（yaw が減る）
+  //   指・マウスを上へ動かす／右スティック上 → 上を見る（カメラが下がる＝pitch が減る）。
+  //   上下は設定（ポーズの「カメラの上下」）で逆にできる
+  const inv = Input.camInvY ? -1 : 1;
   let manual = false;
   if (Input.camDX || Input.camDY) {
     Cam.yaw -= Input.camDX * sens;
-    Cam.pitch += Input.camDY * sens * 0.75;
+    Cam.pitch += Input.camDY * sens * 0.75 * inv;
     manual = true;
   }
   if (Input.camKey) { Cam.yaw -= Input.camKey * dt * 2.6; manual = true; }
   if (Input.camRX || Input.camRY) {
     Cam.yaw -= Input.camRX * Math.abs(Input.camRX) * dt * 3.4;
-    Cam.pitch += Input.camRY * dt * 1.6;
+    Cam.pitch += Input.camRY * dt * 1.6 * inv;
     manual = true;
   }
   Cam.pitch = clamp(Cam.pitch, -0.12, 1.25);

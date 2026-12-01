@@ -52,6 +52,8 @@ function buildStage3(K) {
     wheel: null, gond: [], gate: null, gtiles: [], gateOpen: false, gateT: 0, gateArmed: true,
     boss: null, inZone: false, floats: [],
   };
+  // チェックポイントの旗（77_checkpoint.js）：北の月の池・東の星座の島・西のキノコの崖
+  cpFlag(3, 0, -40); cpFlag(33, 0, 5); cpFlag(-34, 0, 3);
   Level.hud = drawStage3Hud;
   // 星くずの残り時間かボスの体力ゲージが出ている間だけ、HUD を毎フレーム描き直す
   Level.hudActive = () => {
