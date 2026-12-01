@@ -2,7 +2,9 @@
 const hud = hudCanvas.getContext('2d');
 
 // ---------------- セーブ（localStorage）----------------
-// koron-save = { v:1, stages: { [ステージid]: { seeds:[取った種のid], best:ベストタイム(秒), done:全部集めたか } } }
+// koron-save = { v:1, stages: { [ステージid]: { seeds:[取った種のid], best:ベストタイム(秒), done:全部集めたか, ac:[貯金したどんぐりの番号] } },
+//                acorns:貯金のどんぐり, acornFrac:はした, dress:{ own:[買った物], wear:{つけている物}, gift:[知らせた物] } }
+// どんぐりの貯金ときせかえの項目は 80_dress.js が使う（無い古いセーブは dressData() が初めの値で補う）
 const Save = {
   KEY: 'koron-save',
   data: { v: 1, stages: {} },
@@ -48,7 +50,7 @@ const Save = {
 Save.load();
 
 const Game = {
-  state: 'title',   // title | select | erase | play | pause | seed | dead | clear | ending
+  state: 'title',   // title | select | erase | dress | play | pause | seed | dead | clear | ending
   time: 0,          // 経過時間（演出用）
   playTime: 0,      // プレイ時間
   stT: 0,
@@ -74,6 +76,7 @@ const Game = {
 
   newGame(id) {
     if (id !== undefined) this.stageId = id;
+    bankAcorns(); // さっきまでのプレイのどんぐりを貯金へ（80_dress.js）
     buildLevelState(this.stageId);
     if (typeof Music !== 'undefined' && Music.setStyle) Music.setStyle(Level.stage.music);
     this.acorns = 0; this.seeds = 0; this.playTime = 0; this.shownAcorns = 0;
@@ -122,6 +125,7 @@ const Game = {
       if (fullRun && (!sv.best || t < sv.best)) { sv.best = t; this.newRecord = true; }
       else this.newRecord = false;
       Save.write();
+      bankAcorns();
     } else {
       this.state = 'seed'; this.stT = 0;
       P.state = 'win';
@@ -162,6 +166,7 @@ const onOff = (b) => (b ? 'ON' : 'OFF');
 const MENUS = {
   title: [
     { id: 'start', label: () => 'はじめる', big: true },
+    { id: 'dress', label: () => 'きせかえ' },
     { id: 'help', label: () => 'あそびかた' },
     { id: 'erase', label: () => 'きろくを けす' },
   ],
@@ -215,6 +220,7 @@ function menuInput(items) {
 }
 
 function goTitle() {
+  bankAcorns();
   Cam.override = null;
   Game.state = 'title'; Game.stT = 0; Game.menuSel = 0; Game.help = false;
   showStage(0);
@@ -222,6 +228,7 @@ function goTitle() {
 }
 // ステージ選びの画面へ。sel: はじめに選んでおくステージ
 function goSelect(sel) {
+  bankAcorns();
   Cam.override = null;
   Game.state = 'select'; Game.stT = 0; Game.help = false;
   Game.menuSel = clamp(sel === undefined ? Game.stageId : sel, 0, STAGES.length - 1);
@@ -277,16 +284,18 @@ function update(dt) {
     if (Game.stT > 0.3) {
       const id = menuInput(MENUS.title);
       if (id === 'start') goSelect();
+      else if (id === 'dress') openDress();
       else if (id === 'help') Game.help = true;
       else if (id === 'erase') { Game.state = 'erase'; Game.stT = 0; Game.menuSel = 0; }
     }
     return;
   }
+  if (Game.state === 'dress') { updateDress(dt); return; } // きせかえ（80_dress.js）
   if (Game.state === 'erase') {
     // セーブを消す前の確認（「けさない」が先に選ばれている）
     titleCamera(dt);
     updateLevel(dt);
-    if (Input.backP) { Game.state = 'title'; Game.menuSel = 2; Sound.play('cursor'); return; }
+    if (Input.backP) { Game.state = 'title'; Game.menuSel = 3; Sound.play('cursor'); return; }
     if (Game.stT > 0.2) {
       const id = menuInput(MENUS.erase);
       if (id === 'yes') {
@@ -295,7 +304,7 @@ function update(dt) {
         showStage(0);
         Game.titleMsg = 'きろくを けしました'; Game.titleMsgT = 2.5;
         Game.state = 'title'; Game.stT = 0; Game.menuSel = 0;
-      } else if (id === 'no') { Game.state = 'title'; Game.stT = 0; Game.menuSel = 2; }
+      } else if (id === 'no') { Game.state = 'title'; Game.stT = 0; Game.menuSel = 3; }
     }
     return;
   }
@@ -896,6 +905,7 @@ function drawHud() {
   hud.setTransform(hudDpr, 0, 0, hudDpr, 0, 0);
   hud.clearRect(0, 0, hudW, hudH);
   drawHudAll(W, H, S, small, fs, lay);
+  if (R.ok) drawDressNote(W, H); // どんぐりの貯金・とくべつなきせかえのお知らせ（80_dress.js）
   hudValid = st === 'play' && !Game.help && R.ok;
   hudRest = rest;
   hudCommit();
@@ -916,6 +926,7 @@ function drawHudAll(W, H, S, small, fs, lay) {
 
   if (Game.state === 'title' || Game.state === 'erase') { drawTitle(W, H, fs, small); if (Game.help) drawHelp(W, H); return; }
   if (Game.state === 'select') { drawSelect(W, H, fs, small); return; }
+  if (Game.state === 'dress') { drawDress(W, H, fs, small); return; }
   if (Game.state === 'ending') { drawEnding(W, H, fs, small); return; }
 
   // ---- 体力・どんぐり・種・タイム ----
@@ -1065,7 +1076,7 @@ function drawEraseConfirm(W, H, fs) {
   const px = (W - pw) / 2, py = (H - ph) / 2;
   panel(px, py, pw, ph, 18, 'rgba(255,252,240,.97)', '#ff8a8a');
   txt('きろくを けしますか？', W / 2, py + 30, fs + 2, '#e04a5a', 'center', '#fff');
-  txtFit('とった ひかりの種と ベストタイムが ぜんぶ きえます', W / 2, py + 62, fs * 0.8, pw - 30, '#2c3e70', 'center', null);
+  txtFit('ひかりの種・ベストタイム・どんぐりの貯金・きせかえが ぜんぶ きえます', W / 2, py + 62, fs * 0.8, pw - 30, '#2c3e70', 'center', null);
   drawMenu(MENUS.erase, W / 2, py + 86, pw, H);
 }
 

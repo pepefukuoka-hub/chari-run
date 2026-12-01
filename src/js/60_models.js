@@ -42,42 +42,81 @@ function alignY(p, dir, sx, sy, sz) {
   return m;
 }
 
-function buildModels() {
-  // ================= ころん（足元が原点、前が +z）=================
+// ころんの体（体・耳・しっぽ・足・手・マフラーのしっぽ）を作る。
+// look は きせかえ（80_dress.js）の色と柄。省略するといつもの色（オレンジの体に、みどりのしまのマフラー）
+//   look.body  = [ふつう, 暗い, 明るい, 足] の色
+//   look.scarf = [地, 明るい, 暗い] の色、look.pat = 'stripe'（しま）| 'dot'（水玉）| 'check'（チェック）| 'diag'（ななめじま）
+function buildKoron(look) {
+  const C = Object.assign({}, COL);
+  if (look && look.body) [C.body, C.bodyDk, C.bodyLt, C.foot] = look.body;
+  if (look && look.scarf) [C.scarf, C.scarfLt, C.scarfDk] = look.scarf;
+  const pat = (look && look.pat) || 'stripe';
+  const out = {};
+  // マフラーの柄：輪の上の点 p（ローカル）で、地の色か柄の色かを決める
+  const scarfLt = mixc(C.scarf, C.scarfLt, 0.75);
+  const scarfCol = (p) => {
+    const u = (Math.atan2(p[2], p[0]) / TAU + 1) % 1; // 首まわりの角度（0〜1）
+    const v = clamp(p[1] / 0.1, -1, 1);                // 輪の太さ方向（-1〜1）
+    if (pat === 'dot') {
+      const i = Math.floor(u * 14), fu = u * 14 - i;
+      const row = i % 2 ? -0.45 : 0.45;
+      return (fu - 0.5) ** 2 + ((v - row) * 0.45) ** 2 < 0.07 ? C.scarfLt : C.scarf;
+    }
+    if (pat === 'check') return (Math.floor(u * 18) + (v > 0 ? 1 : 0)) % 2 ? C.scarf : scarfLt;
+    if (pat === 'diag') return Math.floor(u * 16 + v * 0.8 + 16) % 2 ? C.scarf : scarfLt;
+    return Math.floor(u * 10) % 2 ? C.scarf : scarfLt;
+  };
   {
     const g = new Geo();
     // 頭と体がひとつになった、おもちのような丸い体
     const head = (p) => {
-      if (p[1] > 0.55) return mixc(COL.body, COL.bodyLt, (p[1] - 0.55) * 1.6);
-      return mixc(COL.bodyDk, COL.body, clamp(p[1] * 0.7 + 0.75, 0, 1));
+      if (p[1] > 0.55) return mixc(C.body, C.bodyLt, (p[1] - 0.55) * 1.6);
+      return mixc(C.bodyDk, C.body, clamp(p[1] * 0.7 + 0.75, 0, 1));
     };
     g.sphere(T(0, 0.7, 0, 0.6, 0.6, 0.56), head, 28, 18);
     // 下側のふくらみ（おなかは白っぽい）
     const lower = (p) => {
-      const base = mixc(COL.bodyDk, COL.body, clamp(p[1] * 0.5 + 0.6, 0, 1));
+      const base = mixc(C.bodyDk, C.body, clamp(p[1] * 0.5 + 0.6, 0, 1));
       const k = smooth(clamp((p[2] - 0.25) / 0.3, 0, 1)) * smooth(clamp((0.85 - Math.abs(p[1] + 0.05)) / 0.25, 0, 1));
-      return mixc(base, COL.belly, k);
+      return mixc(base, C.belly, k);
     };
     g.sphere(T(0, 0.42, 0, 0.57, 0.4, 0.53), lower, 26, 14);
     // 口のまわり（ふっくらした白いマズル）
-    g.sphere(T(0, 0.66, 0.44, 0.22, 0.14, 0.12), COL.belly, 16, 10);
+    g.sphere(T(0, 0.66, 0.44, 0.22, 0.14, 0.12), C.belly, 16, 10);
     // 鼻
-    g.sphere(T(0, 0.725, 0.555, 0.05, 0.035, 0.035), COL.eye, 10, 6);
-    g.sphere(T(-0.015, 0.735, 0.585, 0.014, 0.01, 0.006), COL.white, 5, 3);
+    g.sphere(T(0, 0.725, 0.555, 0.05, 0.035, 0.035), C.eye, 10, 6);
+    g.sphere(T(-0.015, 0.735, 0.585, 0.014, 0.01, 0.006), C.white, 5, 3);
     // ほっぺ
-    for (const sx of [-1, 1]) g.sphere(T(sx * 0.35, 0.7, 0.425, 0.095, 0.058, 0.035, sx * 0.72), COL.cheek, 12, 6);
-    // マフラー（しま模様）
-    const stripe = (p) => {
-      const u = Math.atan2(p[2], p[0]);
-      return Math.floor((u / Math.PI) * 5 + 10) % 2 ? COL.scarf : mixc(COL.scarf, COL.scarfLt, 0.75);
-    };
-    g.torus(T(0, 0.5, 0, 1, 1, 0.97, 0, -0.06), stripe, 0.565, 0.1, 30, 10);
+    for (const sx of [-1, 1]) g.sphere(T(sx * 0.35, 0.7, 0.425, 0.095, 0.058, 0.035, sx * 0.72), C.cheek, 12, 6);
+    // マフラー（柄はきせかえで変わる。いつもは しま模様）
+    g.torus(T(0, 0.5, 0, 1, 1, 0.97, 0, -0.06), scarfCol, 0.565, 0.1, pat === 'stripe' ? 30 : 40, 10);
     // 結び目（背中側）
-    g.sphere(T(0.2, 0.49, -0.56, 0.11, 0.1, 0.09, 0.4), COL.scarf, 10, 8);
+    g.sphere(T(0.2, 0.49, -0.56, 0.11, 0.1, 0.09, 0.4), C.scarf, 10, 8);
     // 頭のてっぺんのくるんとした毛
-    g.arc(T(0, 1.36, 0.02, 1, 1, 1, Math.PI / 2), COL.bodyLt, 0.075, 0.026, -0.9, Math.PI * 0.95, 10, 6);
-    Models.body = g.mesh();
+    g.arc(T(0, 1.36, 0.02, 1, 1, 1, Math.PI / 2), C.bodyLt, 0.075, 0.026, -0.9, Math.PI * 0.95, 10, 6);
+    out.body = g.mesh();
   }
+  // 耳（根もとが原点）
+  out.ear = new Geo()
+    .sphere(T(0, 0.13, 0, 0.17, 0.165, 0.08), (p) => mixc(C.body, C.bodyLt, p[1] * 0.5 + 0.3), 14, 10)
+    .sphere(T(0, 0.13, 0.04, 0.1, 0.1, 0.05), C.cheek, 12, 8)
+    .mesh();
+  // しっぽ（ふわふわの丸）
+  out.tail = new Geo().sphere(T(0, 0, 0, 0.15, 0.14, 0.14), (p) => mixc(C.body, C.belly, p[2] * -0.5 + 0.5), 12, 8).mesh();
+  // 足（底はクリーム色）、手
+  out.foot = new Geo().sphere(T(0, 0.085, 0.05, 0.155, 0.1, 0.205), (p, n) => (n[1] < -0.55 ? C.belly : mixc(C.foot, C.body, p[1] * 0.5 + 0.5)), 14, 8).mesh();
+  out.hand = new Geo().sphere(T(0, 0, 0, 0.12, 0.12, 0.12), (p) => (p[1] < -0.35 || p[2] > 0.55 ? C.belly : C.body), 12, 8).mesh();
+  // マフラーのしっぽ（上端が原点、下へ垂れる。先は明るい色。チェック・ななめじまは帯も入れる）
+  const band = pat === 'check' || pat === 'diag';
+  out.scarfTail = new Geo()
+    .cyl(T(0, -0.3, 0, 0.08, 0.3, 0.028), (p) => (p[1] < 0.18 || (band && Math.floor(p[1] * 5) % 2) ? C.scarfLt : C.scarf), 10)
+    .mesh();
+  return out;
+}
+
+function buildModels() {
+  // ================= ころん（足元が原点、前が +z）=================
+  Object.assign(Models, buildKoron(null));
   // 目（1つぶん）：黒目に大小2つのハイライト
   Models.eye = new Geo()
     .sphere(T(0, 0, 0, 0.088, 0.13, 0.052), (p) => mixc(COL.eye, COL.eyeLo, clamp(-p[1] * 1.4 - 0.2, 0, 1)), 14, 10)
@@ -108,20 +147,6 @@ function buildModels() {
     o.sphere(T(0, -0.025, 0.012, 0.04, 0.022, 0.02), COL.tongue, 10, 6);
     Models.mouthOpen = o.mesh();
   }
-  // 耳（根もとが原点）
-  Models.ear = new Geo()
-    .sphere(T(0, 0.13, 0, 0.17, 0.165, 0.08), (p) => mixc(COL.body, COL.bodyLt, p[1] * 0.5 + 0.3), 14, 10)
-    .sphere(T(0, 0.13, 0.04, 0.1, 0.1, 0.05), COL.cheek, 12, 8)
-    .mesh();
-  // しっぽ（ふわふわの丸）
-  Models.tail = new Geo().sphere(T(0, 0, 0, 0.15, 0.14, 0.14), (p) => mixc(COL.body, COL.belly, p[2] * -0.5 + 0.5), 12, 8).mesh();
-  // 足（底はクリーム色）、手
-  Models.foot = new Geo().sphere(T(0, 0.085, 0.05, 0.155, 0.1, 0.205), (p, n) => (n[1] < -0.55 ? COL.belly : mixc(COL.foot, COL.body, p[1] * 0.5 + 0.5)), 14, 8).mesh();
-  Models.hand = new Geo().sphere(T(0, 0, 0, 0.12, 0.12, 0.12), (p) => (p[1] < -0.35 || p[2] > 0.55 ? COL.belly : COL.body), 12, 8).mesh();
-  // マフラーのしっぽ（上端が原点、下へ垂れる。先はしま）
-  Models.scarfTail = new Geo()
-    .cyl(T(0, -0.3, 0, 0.08, 0.3, 0.028), (p) => (p[1] < 0.18 ? COL.scarfLt : COL.scarf), 10)
-    .mesh();
 
   // ================= どんぐり =================
   // たくさん置かれるので、遠く用のあらい形（lod）も作る。k: 細かさ（1 がふつう）
@@ -267,6 +292,8 @@ function poseDur(from, to) {
 function drawPlayer() {
   if (P.inv > 0 && P.state !== 'dead' && Math.floor(P.inv * 14) % 2 === 0) return;
   const shadowPass = R.pass === 'shadow';
+  // きせかえ（80_dress.js）：体の色・マフラーの柄をそろえ、身につけている物を受け取る
+  const look = typeof Dress !== 'undefined' ? Dress.prepare() : null;
   const PM = PoseMix;
   const t = Game.time;
   const st = P.state;
@@ -647,7 +674,7 @@ function drawPlayer() {
     M4.translate(e, sd * 0.3, 1.1, -0.04);
     M4.rotZ(e, sd * (-0.42 - earZ));
     M4.rotX(e, -0.1 + earX);
-    drawMesh(Models.ear, e);
+    drawMesh(look && look.ear ? look.ear : Models.ear, e); // フードのときは、ねこみみが耳といっしょに動く
   }
   // ---- しっぽ ----
   {
@@ -672,8 +699,8 @@ function drawPlayer() {
     M4.translate(hd, hx * sxz, hy * sq, hz);
     drawMesh(Models.hand, hd);
   }
-  // ---- マフラーのしっぽ（2本。速さと落下でなびく）----
-  {
+  // ---- マフラーのしっぽ（2本。速さと落下でなびく。マントを着ているときはかくれる）----
+  if (!look || !look.hideTails) {
     const wind = clamp(hsp / PL.RUN, 0, 1) + (air ? clamp(Math.abs(P.vy) / 20, 0, 0.7) : 0);
     for (const sd of [-1, 1]) {
       const fl1 = Math.sin(t * 13 + sd) * (0.08 + wind * 0.14);
@@ -690,6 +717,8 @@ function drawPlayer() {
       drawMesh(Models.scarfTail, s);
     }
   }
+  // ---- 身につけている物（ぼうし・せなかの小物。80_dress.js）----
+  if (look) drawDressItems(look, m, body, hsp, air, run, dt, shadowPass);
 }
 
 // 丸い影を地面に落とす（着地位置の目安。本物の影と重なるので控えめ）
@@ -703,6 +732,7 @@ function drawShadow(x, y, z, r, a = 0.32) {
 }
 
 // ---------- 粒子 ----------
+const DUST_COL = [0.96, 0.92, 0.84]; // 土ぼこりの色
 // 種類：ふつうの粒（土ぼこり）／光る粒（emit）／星（star）／輪（ring）／閃光（flash）
 const Fx = {
   list: [],
@@ -711,9 +741,16 @@ const Fx = {
   scaleN(n) { return Perf.q.fx >= 1 ? n : Math.max(1, Math.round(n * Perf.q.fx)); },
   dust(x, y, z, n) {
     n = this.scaleN(n);
+    // 足あとの粒の色（きせかえ。80_dress.js）。光る粒にするものもある
+    const tr = typeof Dress !== 'undefined' ? Dress.trail() : null;
     for (let i = 0; i < n; i++) {
       const a = Math.random() * TAU, s = 1 + Math.random() * 2;
-      this.add({ x: x + Math.cos(a) * 0.3, y: y + 0.12, z: z + Math.sin(a) * 0.3, vx: Math.cos(a) * s, vy: 0.8 + Math.random() * 1.4, vz: Math.sin(a) * s, life: 0.55, max: 0.55, size: 0.2 + Math.random() * 0.14, col: [0.96, 0.92, 0.84], grav: -1.5, alpha: 0.55, drag: 3 });
+      const o = { x: x + Math.cos(a) * 0.3, y: y + 0.12, z: z + Math.sin(a) * 0.3, vx: Math.cos(a) * s, vy: 0.8 + Math.random() * 1.4, vz: Math.sin(a) * s, life: 0.55, max: 0.55, size: 0.2 + Math.random() * 0.14, col: DUST_COL, grav: -1.5, alpha: 0.55, drag: 3 };
+      if (tr) {
+        o.col = tr.cols[Math.floor(Math.random() * tr.cols.length)];
+        if (tr.glow) { o.emit = 1; o.star = tr.star && Math.random() < 0.6; o.rot = Math.random() * TAU; o.size *= 0.7; o.alpha = 0.95; o.life = o.max = 0.75; o.grav = tr.grav ?? -1.5; }
+      }
+      this.add(o);
     }
   },
   skid(x, y, z) { if (Math.random() < 0.5) this.dust(x, y, z, 1); },
