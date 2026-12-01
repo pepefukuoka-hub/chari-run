@@ -205,7 +205,8 @@ const MENUS = {
   ],
 };
 // ポーズの項目（案内を出している間は「あんないを とばす」を足す）
-const PAUSE_GUIDE = [{ id: 'guideSkip', label: () => 'あんないを とばす' }].concat(MENUS.pause);
+// 「つづける」を先頭のままにして、すぐ下に入れる（Enter ですぐ再開できるように）
+const PAUSE_GUIDE = [MENUS.pause[0], { id: 'guideSkip', label: () => 'あんないを とばす' }].concat(MENUS.pause.slice(1));
 function pauseItems() { return Guide.active ? PAUSE_GUIDE : MENUS.pause; }
 // 画面に描いたボタンの位置（タップ判定用。毎フレーム中身だけ書きかえる）
 const menuRects = [];
@@ -334,7 +335,7 @@ function update(dt) {
     if (Input.pauseP || Input.backP) { Game.state = 'play'; Sound.setDuck(1); Sound.play('pause'); return; }
     const id = menuInput(pauseItems());
     if (id === 'resume') { Game.state = 'play'; Sound.setDuck(1); }
-    else if (id === 'guideSkip') { Guide.skip(); Game.menuSel = 0; }
+    else if (id === 'guideSkip') { Guide.skip(); Game.menuSel = 0; } // 項目が1つ減るので「つづける」に戻す
     else if (id === 'invy') setCamInvY(!Input.camInvY);
     else if (id === 'restart') Game.newGame();
     else if (id === 'sfx') Sound.setSfx(!Sound.sfxOn);
