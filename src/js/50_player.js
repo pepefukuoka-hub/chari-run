@@ -71,6 +71,14 @@ function playerReset(x, y, z, yaw) {
   P.safe = [x, y, z];
 }
 
+// 落ちたあと・たおれたあとに、安全な場所へ戻す。
+// 少し上（+0.2）から出すが、「安全な位置」は地面の高さのまま覚えておく
+//（すぐにまた落ちても、戻る高さが 0.2 ずつ上がっていかないように）
+function playerRespawn(x, y, z, yaw) {
+  playerReset(x, y + 0.2, z, yaw);
+  P.safe[1] = y;
+}
+
 function playerHurt(fromX, fromZ, dmg = 1) {
   if (P.inv > 0 || P.state === 'dead' || P.state === 'win') return;
   P.hp -= dmg;
@@ -183,6 +191,9 @@ function updatePlayer(dt) {
     P.vy -= PL.GRAV * 0.6 * dt;
     P.y += P.vy * dt;
     P.flip += dt * 6;
+    // 落ちてたおれたときに、どこまでも落ち続けないよう 雲の下で止める
+    const floor = World.killY - 6;
+    if (P.y < floor) { P.y = floor; P.vy = 0; }
     return;
   }
   if (P.state === 'win') {
@@ -323,6 +334,9 @@ function groundNormal(dt) {
     else if (P.slope < -0.05) target *= 1 + Math.min(0.2, -P.slope * 0.4);
     const want = Math.atan2(inp.ax, inp.az);
     const diff = angDiff(P.yaw, want);
+    // 止まっているときに後ろ・横へ入れたら、まずその場で向きを変える
+    //（向きを変えながら歩き出すと、手前へ入れたのに横へ大きくふくらんで見える）
+    if (P.speed < 1.5 && Math.abs(diff) > 1.2) target = 0;
     if (Math.abs(diff) > 2.3 && P.speed > 5.5 && !P.crouching) {
       // 急な切り返し：ブレーキ（スキッド）
       P.skidT = 0.32; P.skidYaw = want;

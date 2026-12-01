@@ -588,6 +588,8 @@ function buildStage1(K) {
   void once; void onceStage;
   Level.acornSeed = { n: 50, id: 5, msg: 'どんぐり50こ！ スタート地点に ひかりの種が あらわれた！' };
   Level.arenaSeed = { id: 3, msg: '高台の敵を ぜんぶ たおした！ ひかりの種が あらわれた！' };
+  // チェックポイントの旗（77_checkpoint.js）：東の浮島・西の高台・えんとつ島
+  cpFlag(73.5, 7.5, 6); cpFlag(-50.5, 8, 4); cpFlag(5, 0, 40.5);
 
   // ================= 中央の島（はじまりの草原） =================
   island(0, 0, 28, 0, 10);

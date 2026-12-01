@@ -43,6 +43,8 @@ function buildStage2(K) {
   void onceStage;
   const S2 = Level.s2 = { windT: 0, gustOn: false, slab: null, broken: false, icicles: [], balls: [], lamps: [], crystals: [] };
   Level.arenaSeed = { id: 5, msg: 'ゆきだるんを ぜんぶ たおした！ ひかりの種が あらわれた！' };
+  // チェックポイントの旗（77_checkpoint.js）：つり橋のむこう・ゆきだるん広場・雪山のてっぺん・灯台の島
+  cpFlag(3, 0, -56); cpFlag(28, 1.2, 25); cpFlag(-53, 12, -14); cpFlag(58, 7, -21);
 
   // ---------- 色 ----------
   const SNOW = hex(0xf3f7ff), SNOW2 = hex(0xdde6f5), SNOWSH = hex(0xc9d3ea);
