@@ -1,16 +1,32 @@
-// キャラクター 8人（ころんの空島アドベンチャーのなかまと、新しい2人）。重さで性能が少しちがう（50_kart.js の WEIGHT）
+// キャラクター 8人（ころんの空島アドベンチャーのなかまと、新しい2人）
+// 性能は 重さ（50_kart.js の WEIGHT）が もと。そこへ キャラごとの少しの ちがい（st）と「とくいわざ」（sp）を足す
+//   st: { acc 加速, top 最高速, hand 曲がり, mass 重さ, off オフロード（草・砂で おそくなる分を何倍にするか。小さいほど強い）} はすべて 倍率
+//   sp: とくいわざの名前（50_kart.js・70_items.js で使う）
 // build(g, X)：運転する人の形を g に足す。X(m) はキャラの足もと基準の行列を、カートの席に置く行列に直す
 //   キャラの基準：足もとが原点、前が +z、背の高さ 1.4 くらい（scale で調整）
 const CHARS = [
-  { name: 'ころん', weight: 1, main: hex(0xff8a3a), acc: hex(0x23b3a4), ui: '#ff9a4a', desc: 'まるくて げんきな 空島の子', scale: 0.72, build: buildKoronDriver },
-  { name: 'もこもこ', weight: 1, main: hex(0x9c7fe0), acc: hex(0xff9ec4), ui: '#a486e6', desc: 'ふわふわ むらさき。じつは のんびりや', scale: 0.66, build: buildMokoDriver },
-  { name: 'ぴょんまる', weight: 0, main: hex(0x5fcf6f), acc: hex(0xffd166), ui: '#6fcf7f', desc: 'はねるのが だいすき。かるくて すばしこい', scale: 0.85, build: buildPyonDriver },
-  { name: 'トゲコロ', weight: 2, main: hex(0x5a5e7a), acc: hex(0xfff3c4), ui: '#6c7090', desc: 'トゲトゲで おもたい。ぶつかりに つよい', scale: 0.7, build: buildTogeDriver },
-  { name: 'ゆきだるん', weight: 2, main: hex(0x9fd8ff), acc: hex(0x2f7fc4), ui: '#8fd3ff', desc: '雪の島から来た。さむいのは へっちゃら', scale: 0.5, build: buildSnowDriver },
-  { name: 'ホーロック', weight: 2, main: hex(0x4d4f96), acc: hex(0xd8b25e), ui: '#5d5fae', desc: 'ねじまきフクロウ。ボスの ほこり', scale: 0.33, build: buildOwlDriver },
-  { name: 'わたぐも', weight: 0, main: hex(0x7fc4f0), acc: hex(0xffb3c8), ui: '#7fc4f0', desc: 'くもの ひつじ。風にのって ふわっと走る', scale: 0.74, build: buildCloudSheepDriver },
-  { name: 'てんとん', weight: 1, main: hex(0xe8463c), acc: hex(0x2a2a38), ui: '#ff6b5e', desc: 'ななつぼしの てんとう虫。まがるのが じょうず', scale: 0.78, build: buildLadybugDriver },
+  { name: 'ころん', weight: 1, main: hex(0xff8a3a), acc: hex(0x23b3a4), ui: '#ff9a4a', desc: 'まるくて げんきな 空島の子', scale: 0.72, build: buildKoronDriver,
+    st: { acc: 1, top: 1, hand: 1.02, mass: 1, off: 1 }, sp: 'spark', spName: 'ひばな名人', spDesc: 'ドリフトの火花が はやく たまる' },
+  { name: 'もこもこ', weight: 1, main: hex(0x9c7fe0), acc: hex(0xff9ec4), ui: '#a486e6', desc: 'ふわふわ むらさき。じつは のんびりや', scale: 0.66, build: buildMokoDriver,
+    st: { acc: 1.03, top: 0.997, hand: 1, mass: 1.05, off: 0.95 }, sp: 'fluffy', spName: 'ふわふわクッション', spDesc: '当てられても すぐに 立ちなおる' },
+  { name: 'ぴょんまる', weight: 0, main: hex(0x5fcf6f), acc: hex(0xffd166), ui: '#6fcf7f', desc: 'はねるのが だいすき。かるくて すばしこい', scale: 0.85, build: buildPyonDriver,
+    st: { acc: 1.02, top: 1.003, hand: 1, mass: 1, off: 1 }, sp: 'trick', spName: 'ぴょんぴょんトリック', spDesc: 'ジャンプ台のトリックで 長く ダッシュ' },
+  { name: 'トゲコロ', weight: 2, main: hex(0x5a5e7a), acc: hex(0xfff3c4), ui: '#6c7090', desc: 'トゲトゲで おもたい。ぶつかりに つよい', scale: 0.7, build: buildTogeDriver,
+    st: { acc: 1, top: 0.995, hand: 1, mass: 1, off: 1 }, sp: 'spiky', spName: 'トゲトゲよろい', spDesc: 'ぷにぷにトラップを トゲで わって すすむ' },
+  { name: 'ゆきだるん', weight: 2, main: hex(0x9fd8ff), acc: hex(0x2f7fc4), ui: '#8fd3ff', desc: '雪の島から来た。さむいのは へっちゃら', scale: 0.5, build: buildSnowDriver,
+    st: { acc: 1.04, top: 0.998, hand: 1.03, mass: 1, off: 1 }, sp: 'ice', spName: 'こおりの足', spDesc: '氷の上でも すべらず ぐんぐん 進む' },
+  { name: 'ホーロック', weight: 2, main: hex(0x4d4f96), acc: hex(0xd8b25e), ui: '#5d5fae', desc: 'ねじまきフクロウ。ボスの ほこり', scale: 0.33, build: buildOwlDriver,
+    st: { acc: 0.97, top: 1.004, hand: 0.98, mass: 1.25, off: 1 }, sp: 'heavy', spName: 'どっしりボディ', spDesc: 'とても おもくて 押し負けない。ぶつかっても おそくならない' },
+  { name: 'わたぐも', weight: 0, main: hex(0x7fc4f0), acc: hex(0xffb3c8), ui: '#7fc4f0', desc: 'くもの ひつじ。風にのって ふわっと走る', scale: 0.74, build: buildCloudSheepDriver,
+    st: { acc: 1, top: 1.005, hand: 0.98, mass: 1, off: 1 }, sp: 'float', spName: 'ふんわりジャンプ', spDesc: '空中で ふわっと 長く うかぶ' },
+  { name: 'てんとん', weight: 1, main: hex(0xe8463c), acc: hex(0x2a2a38), ui: '#ff6b5e', desc: 'ななつぼしの てんとう虫。まがるのが じょうず', scale: 0.78, build: buildLadybugDriver,
+    st: { acc: 1, top: 1.003, hand: 1.06, mass: 1, off: 0.6 }, sp: 'grip', spName: 'はっぱの上も へっちゃら', spDesc: '草や 砂の上でも おそくなりにくい' },
 ];
+// 重さ × キャラのちがい = 走りの性能（カートを作るとき1回だけ。物理は k.wt を読む）
+function kartStats(ch) {
+  const w = WEIGHT[ch.weight], s = ch.st;
+  return { name: w.name, acc: w.acc * s.acc, top: w.top * s.top, hand: w.hand * s.hand, mass: w.mass * s.mass, off: s.off, sp: ch.sp };
+}
 
 // カートの席の位置（キャラの足もとを ここへ）
 const SEAT = [0, 0.64, -0.2];

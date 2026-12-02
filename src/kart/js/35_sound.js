@@ -134,6 +134,16 @@ const Sound = {
       case 'trap': this.tone(300, 160, 0.2, 'sine', 0.2); this.tone(600, 200, 0.15, 'triangle', 0.06, 0.03); break;
       case 'star': [1568, 2093, 2637].forEach((f, i) => this.tone(f, f * 1.02, 0.16, 'sine', 0.1, i * 0.04, { echo: true })); break;
       case 'barrier': [523, 659, 784, 1047, 1319].forEach((f, i) => this.tone(f, f, 0.2, 'triangle', 0.1, i * 0.04, { echo: true })); break;
+      case 'triple': [659, 880, 1175].forEach((f, i) => this.tone(f, f * 1.5, 0.12, 'triangle', 0.1, i * 0.07, { slide: 0.5 })); break; // みつごだま：くるくる回りだす
+      case 'block': this.tone(1200, 600, 0.08, 'square', 0.06, 0, { lp: 2600 }); this.noise(0.12, 0.16, 3000, 900); break; // 持った物で ふせいだ
+      case 'pop': this.tone(500, 1400, 0.07, 'sine', 0.2); this.noise(0.06, 0.12, 2500, 1200); break; // トゲで わった
+      case 'candy': this.noise(0.35, 0.16, 1200, 400, 'lowpass'); [880, 740, 988].forEach((f, i) => this.tone(f, f * 0.8, 0.14, 'sine', 0.08, 0.05 + i * 0.06)); break; // もふっ
+      case 'rain': // ゴロゴロ…ざあざあ
+        this.noise(0.9, 0.22, 220, 90, 'lowpass', 0, 1.5);
+        this.noise(1.4, 0.08, 5000, 3000, 'highpass', 0.15, 0.7);
+        this.tone(90, 55, 0.7, 'sawtooth', 0.05, 0.05, { lp: 300 });
+        break;
+      case 'warp': [784, 1047, 1319, 1568, 2093].forEach((f, i) => this.tone(f, f * 1.03, 0.18, 'sine', 0.07, i * 0.035, { echo: true })); this.noise(0.5, 0.1, 600, 4000, 'bandpass', 0, 1.5); break; // ふわっ
       case 'hit': this.noise(0.15, 0.25, 2500, 500); this.tone(400, 100, 0.2, 'square', 0.07, 0, { lp: 1600 }); break;
       case 'cd': this.tone(660, 660, 0.22, 'square', 0.09, 0, { lp: 2400 }); this.tone(660, 660, 0.25, 'sine', 0.12); break;
       case 'go': this.tone(1320, 1320, 0.6, 'square', 0.09, 0, { lp: 3000 }); this.tone(1320, 1320, 0.7, 'sine', 0.14); break;

@@ -152,6 +152,33 @@ function buildKartModels() {
     Models.trap = g.mesh();
   }
   Models.star = buildStar(hex(0xffd84a));
+  // みつごだま：水色と白の しましま玉（小さな目つき）
+  {
+    const g = new Geo();
+    g.sphere(T(0, 0, 0, 0.55, 0.55, 0.55), (p) => (Math.floor(p[1] * 3.2 + 8) % 2 ? hex(0x6fb8ff) : hex(0xf2f8ff)), 16, 10);
+    for (const sx of [-1, 1]) g.sphere(T(sx * 0.16, 0.08, 0.5, 0.06, 0.09, 0.04), COL.eye, 6, 4);
+    Models.ball3 = g.mesh();
+  }
+  // もくもく わたあめ：ピンクと白の ふわふわ雲
+  {
+    const g = new Geo();
+    const fluff = (p) => mixc(hex(0xff9ccc), hex(0xfff0f8), clamp(p[1] * 0.6 + 0.5, 0, 1));
+    g.sphere(T(0, 0, 0, 0.7, 0.55, 0.7), fluff, 12, 8);
+    for (const q of fibPoints(10)) g.sphere(T(q[0] * 0.55, q[1] * 0.4, q[2] * 0.55, 0.34, 0.3, 0.34), fluff, 8, 6);
+    for (const sx of [-1, 1]) g.sphere(T(sx * 0.2, 0.08, 0.72, 0.06, 0.09, 0.04), COL.eye, 6, 4);
+    g.arc(T(0, -0.08, 0.74, 1, 1, 1), COL.eye, 0.07, 0.016, Math.PI + 0.4, TAU - 0.4, 8, 4);
+    Models.candy = g.mesh();
+  }
+  // ざあざあぐも：灰色がかった青い雨ぐも（ねむそうな目）
+  {
+    const g = new Geo();
+    const cl = (p) => mixc(hex(0x5d6a8e), hex(0xb6c2dc), clamp(p[1] * 0.6 + 0.5, 0, 1));
+    g.sphere(T(0, 0, 0, 1.15, 0.6, 0.85), cl, 14, 8);
+    for (const [x, y, z, r] of [[-0.75, 0.15, 0, 0.6], [0.75, 0.1, 0.05, 0.55], [-0.2, 0.45, 0, 0.62], [0.35, 0.4, -0.1, 0.5]]) g.sphere(T(x, y, z, r, r * 0.9, r), cl, 10, 7);
+    for (const sx of [-1, 1]) g.arc(T(sx * 0.3, 0.05, 0.84, 1, 1, 1), COL.eye, 0.1, 0.022, Math.PI + 0.5, TAU - 0.5, 8, 4);
+    g.sphere(T(0, -0.18, 0.82, 0.08, 0.05, 0.03), COL.eye, 6, 4);
+    Models.rainCloud = g.mesh();
+  }
   // キャラ選びの台（白と黄色の まる台）
   Models.turntable = new Geo().cyl(T(0, -0.1, 0, 2.4, 0.4, 2.4), (p, n) => (n[1] > 0.5 ? (Math.floor((Math.atan2(p[2], p[0]) / TAU + 1) * 12) % 2 ? hex(0xfff3dc) : hex(0xffd166)) : hex(0xd8a03a)), 36).mesh();
   Models.bubble = new Geo().sphere(T(0, 0, 0, 1, 1, 1), WHITE, 18, 12).mesh();

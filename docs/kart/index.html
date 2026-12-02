@@ -1916,6 +1916,16 @@ const Sound = {
       case 'trap': this.tone(300, 160, 0.2, 'sine', 0.2); this.tone(600, 200, 0.15, 'triangle', 0.06, 0.03); break;
       case 'star': [1568, 2093, 2637].forEach((f, i) => this.tone(f, f * 1.02, 0.16, 'sine', 0.1, i * 0.04, { echo: true })); break;
       case 'barrier': [523, 659, 784, 1047, 1319].forEach((f, i) => this.tone(f, f, 0.2, 'triangle', 0.1, i * 0.04, { echo: true })); break;
+      case 'triple': [659, 880, 1175].forEach((f, i) => this.tone(f, f * 1.5, 0.12, 'triangle', 0.1, i * 0.07, { slide: 0.5 })); break; // みつごだま：くるくる回りだす
+      case 'block': this.tone(1200, 600, 0.08, 'square', 0.06, 0, { lp: 2600 }); this.noise(0.12, 0.16, 3000, 900); break; // 持った物で ふせいだ
+      case 'pop': this.tone(500, 1400, 0.07, 'sine', 0.2); this.noise(0.06, 0.12, 2500, 1200); break; // トゲで わった
+      case 'candy': this.noise(0.35, 0.16, 1200, 400, 'lowpass'); [880, 740, 988].forEach((f, i) => this.tone(f, f * 0.8, 0.14, 'sine', 0.08, 0.05 + i * 0.06)); break; // もふっ
+      case 'rain': // ゴロゴロ…ざあざあ
+        this.noise(0.9, 0.22, 220, 90, 'lowpass', 0, 1.5);
+        this.noise(1.4, 0.08, 5000, 3000, 'highpass', 0.15, 0.7);
+        this.tone(90, 55, 0.7, 'sawtooth', 0.05, 0.05, { lp: 300 });
+        break;
+      case 'warp': [784, 1047, 1319, 1568, 2093].forEach((f, i) => this.tone(f, f * 1.03, 0.18, 'sine', 0.07, i * 0.035, { echo: true })); this.noise(0.5, 0.1, 600, 4000, 'bandpass', 0, 1.5); break; // ふわっ
       case 'hit': this.noise(0.15, 0.25, 2500, 500); this.tone(400, 100, 0.2, 'square', 0.07, 0, { lp: 1600 }); break;
       case 'cd': this.tone(660, 660, 0.22, 'square', 0.09, 0, { lp: 2400 }); this.tone(660, 660, 0.25, 'sine', 0.12); break;
       case 'go': this.tone(1320, 1320, 0.6, 'square', 0.09, 0, { lp: 3000 }); this.tone(1320, 1320, 0.7, 'sine', 0.14); break;
@@ -3619,10 +3629,11 @@ const CLASSES = [
   { id: 2, name: 'あらし', sub: 'はやい', top: 26.5, cpu: 1.0, cpuCorner: 1.03 },
 ];
 // 重さ：軽い（加速・曲がりやすさ ◎、最高速・押し合い △）／ふつう／重い（その逆）
+// ひとり走りのタイムの差が 1% くらいに収まるようにしてある（軽い人は 当てられたあとの立ちなおりが はやい）
 const WEIGHT = [
-  { name: 'かるい', acc: 1.16, top: 0.975, hand: 1.1, mass: 1.0 },
+  { name: 'かるい', acc: 1.18, top: 0.997, hand: 1.1, mass: 1.0 },
   { name: 'ふつう', acc: 1.0, top: 1.0, hand: 1.0, mass: 1.35 },
-  { name: 'おもい', acc: 0.86, top: 1.022, hand: 0.92, mass: 1.75 },
+  { name: 'おもい', acc: 0.85, top: 1.004, hand: 0.92, mass: 1.75 },
 ];
 const SURF_MUL = [1, 0.97, 0.56, 0.5, 1, 1, 1]; // 道・縁石・草・砂・加速板・ジャンプ台・氷
 // 氷の上：横すべりが残りやすく（ix/iz のへり方がゆっくり）、加速が弱い
@@ -3654,7 +3665,7 @@ function remoteController(buf) {
 function makeKart(id, charId, ctrl) {
   const ch = CHARS[charId];
   return {
-    id, charId, ch, wt: WEIGHT[ch.weight], ctrl, inp: makeKartInput(),
+    id, charId, ch, wt: kartStats(ch), ctrl, inp: makeKartInput(),
     prevDrift: false, prevItem: false,
     x: 0, y: 0, z: 0, yaw: 0, spd: 0, vy: 0, ix: 0, iz: 0,
     grounded: true, airT: 0, gnd: { y: 0, nx: 0, ny: 1, nz: 0, surf: 0, i: 0, d: 0, onRoad: true, ramp: null },
@@ -3664,6 +3675,9 @@ function makeKart(id, charId, ctrl) {
     drift: 0, driftT: 0, driftLv: 0,
     boostT: 0, boostK: 1, spinT: 0, spinA: 0, starT: 0, stallT: 0, squash: 1,
     item: null, itemN: 0, roll: 0, rollItem: null, hitCool: 0,
+    holdT: 0,              // アイテムを うしろに持っている時間（0 = 持っていない）
+    orbitOn: 0,            // みつごだまを まわりに出している
+    rainT: 0, candyT: 0, warpT: 0, // ざあざあぐもで おそい／わたあめが ついている（見た目は本人だけ）／そよかぜのはねで とんだ直後
     // 周回
     ti: 0, prog: 0, lap: 1, lapStart: 0, lapTimes: [], finished: false, finishT: 0, rank: 1, wrongT: 0, safeI: 0,
     rescue: null, stuckT: 0,
@@ -3678,7 +3692,8 @@ function makeKart(id, charId, ctrl) {
 const _g = { y: 0, nx: 0, ny: 1, nz: 0, surf: 0, i: 0, d: 0, onRoad: false, ramp: null };
 const _l2 = { d: 0, u: 0 };
 
-function kartTop(k) { return Race.cls.top * k.wt.top * (k.ctrl.kind === 'cpu' ? k.ai.speedK : 1); }
+function kartTop(k) { return Race.cls.top * k.wt.top * (k.ctrl.kind === 'cpu' ? k.ai.speedK : 1) * (k.rainT > 0 ? RAIN_SLOW : 1); }
+const RAIN_SLOW = 0.8; // ざあざあぐもの雨の中の 最高速の倍率
 
 function kartStep(k, dt) {
   if (k.rescue) { rescueStep(k, dt); return; }
@@ -3690,22 +3705,37 @@ function kartStep(k, dt) {
   if (k.boostT > 0) k.boostT -= dt;
   if (k.starT > 0) k.starT -= dt;
   if (k.stallT > 0) k.stallT -= dt;
+  if (k.rainT > 0) k.rainT -= dt;
+  if (k.candyT > 0) k.candyT -= dt;
+  if (k.warpT > 0) k.warpT -= dt;
   const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
   const spin = k.spinT > 0;
   if (spin) { k.spinT -= dt; k.spinA += dt * 14 * Math.min(1, k.spinT + 0.3); }
   else k.spinA = 0;
 
   // ---- アイテム ----
-  if (itemPress && !spin) useItem(k);
+  // ころころ玉・ぷにぷにトラップ・わたあめは、押しっぱなしで うしろに持てる（うしろから来た物を ふせぐ）。はなすと使う
+  if (!spin) {
+    if (itemPress && k.item && !k.roll) {
+      if (ITEM_HOLD[k.item] && !k.holdT) k.holdT = dt;
+      else if (!k.holdT) useItem(k);
+    }
+    if (k.holdT > 0 && !itemPress) {
+      if (!k.item || !ITEM_HOLD[k.item]) k.holdT = 0;
+      else if (inp.item) k.holdT += dt;
+      else { k.holdT = 0; useItem(k); }
+    }
+  }
 
   // ---- 速さ ----
   const top = kartTop(k) * (k.ctrl.kind === 'cpu' ? k.ai.rubber : 1);
-  const surfK = k.boostT > 0 && k.surf >= 2 && k.surf <= 3 ? 0.95 : SURF_MUL[k.surf];
+  const surfK = k.boostT > 0 && k.surf >= 2 && k.surf <= 3 ? 0.95 : 1 - (1 - SURF_MUL[k.surf]) * wt.off;
   let target = top * (k.grounded ? surfK : 1);
   if (k.starT > 0) target *= 1.1;
   if (k.boostT > 0) target = Math.max(target, top * 1.36 * k.boostK);
   const canDrive = !spin && k.stallT <= 0 && Race.state === 'race' || (Race.state === 'finish' && !spin);
   const onIce = k.grounded && k.surf === SURF.ICE;
+  const iceK = wt.sp === 'ice' ? 0.35 : 1; // ゆきだるん：氷で すべりにくい
   const offK = k.surf >= 2 && k.surf !== SURF.ICE; // 草・砂など（氷は のぞく）
   if (canDrive && k.grounded) {
     if (inp.brake && !(inp.accel > 0 && k.drift)) {
@@ -3716,7 +3746,7 @@ function kartStep(k, dt) {
       if (k.spd < 0) k.spd += 30 * dt;
       if (k.spd < target) {
         const f = clamp(k.spd / target, 0, 1);
-        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt * (onIce ? ICE.acc : 1));
+        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt * (onIce && wt.sp !== 'ice' ? ICE.acc : 1));
       } else k.spd = approach(k.spd, target, (offK ? 26 : 9) * dt);
     } else {
       k.spd = approach(k.spd, 0, (offK ? 14 : onIce ? 3 : 6) * dt);
@@ -3737,7 +3767,7 @@ function kartStep(k, dt) {
     // ドリフト中：曲がる向きは決まっていて、ハンドルで強さだけ変わる（内へ切ると きつく、外へ切ると ゆるく）
     const into = clamp(k.st * k.drift, -1, 1);
     yawRate = k.drift * (1.3 + 0.8 * into) * wt.hand;
-    k.driftT += dt * (0.75 + 0.6 * Math.max(0, into)) * (k.grounded ? 1 : 0.3);
+    k.driftT += dt * (0.75 + 0.6 * Math.max(0, into)) * (k.grounded ? 1 : 0.3) * (wt.sp === 'spark' ? 1.22 : 1); // ころん：火花が はやい
     const lv = k.driftT > KART.DRIFT2 ? 2 : k.driftT > KART.DRIFT1 ? 1 : 0;
     if (lv > k.driftLv) { k.driftLv = lv; if (k === Race.player) Sound.play(lv === 2 ? 'spark2' : 'spark1'); }
     // 離したらミニターボ。遅くなりすぎ・当てられたら おしまい
@@ -3752,7 +3782,7 @@ function kartStep(k, dt) {
   k.yaw = angDiff(0, k.yaw);
   // 氷：向きを変えても、前の向きの勢いが横すべりとして残る
   if (onIce && !spin) {
-    const keep = ICE.keep * k.spd;
+    const keep = ICE.keep * iceK * k.spd;
     k.ix += (Math.sin(yaw0) - Math.sin(k.yaw)) * keep;
     k.iz += (Math.cos(yaw0) - Math.cos(k.yaw)) * keep;
   }
@@ -3773,7 +3803,7 @@ function kartStep(k, dt) {
   const rx = -nfz, rz = nfx;
   k.x += (nfx * k.spd + rx * slip + k.ix) * dt;
   k.z += (nfz * k.spd + rz * slip + k.iz) * dt;
-  const dec = Math.exp(-(onIce ? ICE.decay : k.grounded ? 4 : 0.6) * dt);
+  const dec = Math.exp(-(onIce ? ICE.decay / iceK : k.grounded ? 4 : 0.6) * dt);
   k.ix *= dec; k.iz *= dec;
 
   // ---- 地面 ----
@@ -3798,7 +3828,8 @@ function kartStep(k, dt) {
     }
   } else {
     k.airT += dt;
-    k.vy -= KART.G * dt * Track.grav[k.ti];
+    // わたぐも：落ちるときは ふんわり（上がるときは ふつう）
+    k.vy -= KART.G * dt * Track.grav[k.ti] * (wt.sp === 'float' && k.vy < 0 ? 0.72 : 1);
     k.y += k.vy * dt;
     if (g && k.y <= gy && k.y > gy - 2.5) {
       // 着地
@@ -3813,7 +3844,7 @@ function kartStep(k, dt) {
         if (inp.drift && dir && sp > 8 && !spin) { k.drift = dir; k.driftT = 0; k.driftLv = 0; }
       }
       if (k.onRamp === 'air') {
-        if (k.trick) { k.boostT = Math.max(k.boostT, 0.6); k.boostK = 0.9; if (k === Race.player) Sound.play('turbo', 0.6); }
+        if (k.trick) { k.boostT = Math.max(k.boostT, wt.sp === 'trick' ? 1.15 : 0.6); k.boostK = wt.sp === 'trick' ? 1 : 0.9; if (k === Race.player) Sound.play('turbo', 0.6); }
         k.onRamp = null; k.trick = 0;
       }
       k.airT = 0;
@@ -3951,7 +3982,8 @@ function kartsCollide(list) {
         const ja = j / ma, jb = j / mb;
         A.ix -= nx * ja; A.iz -= nz * ja;
         B.ix += nx * jb; B.iz += nz * jb;
-        A.spd *= 0.985; B.spd *= 0.985;
+        if (A.wt.sp !== 'heavy') A.spd *= 0.985;
+        if (B.wt.sp !== 'heavy') B.spd *= 0.985;
         if (-rel > 3 && (A === Race.player || B === Race.player)) Sound.play('bump', clamp(-rel / 12, 0.3, 1));
         A.squash = B.squash = 0.92;
       }
@@ -3964,7 +3996,10 @@ function kartsCollide(list) {
 // 当てられてスピン（バリア中は平気）
 function spinOut(k, dur, by) {
   if (k.starT > 0 || k.spinT > 0 || k.rescue || k.hitCool > 0) return false;
+  if (k.wt.sp === 'fluffy') dur *= 0.6; // もこもこ：すぐ立ちなおる
   k.spinT = dur; k.hitCool = dur + 0.6;
+  // うしろに持っていた物は 落とす
+  if (k.holdT > 0) { k.holdT = 0; dropHeld(k); }
   if (k.drift) endDrift(k, false);
   k.boostT = 0;
   k.spd *= 0.55;
@@ -3979,6 +4014,8 @@ function startRescue(k) {
   k.rescue = { t: 0, i: Track.wrap(k.safeI - 4) };
   if (k.drift) endDrift(k, false);
   k.spd = 0; k.boostT = 0; k.ix = k.iz = 0;
+  if (k.holdT > 0) { k.holdT = 0; dropHeld(k); }
+  if (k.orbitOn) clearOrbit(k);
   if (k === Race.player) Sound.play('fall');
 }
 function rescueStep(k, dt) {
@@ -4229,6 +4266,33 @@ function buildKartModels() {
     Models.trap = g.mesh();
   }
   Models.star = buildStar(hex(0xffd84a));
+  // みつごだま：水色と白の しましま玉（小さな目つき）
+  {
+    const g = new Geo();
+    g.sphere(T(0, 0, 0, 0.55, 0.55, 0.55), (p) => (Math.floor(p[1] * 3.2 + 8) % 2 ? hex(0x6fb8ff) : hex(0xf2f8ff)), 16, 10);
+    for (const sx of [-1, 1]) g.sphere(T(sx * 0.16, 0.08, 0.5, 0.06, 0.09, 0.04), COL.eye, 6, 4);
+    Models.ball3 = g.mesh();
+  }
+  // もくもく わたあめ：ピンクと白の ふわふわ雲
+  {
+    const g = new Geo();
+    const fluff = (p) => mixc(hex(0xff9ccc), hex(0xfff0f8), clamp(p[1] * 0.6 + 0.5, 0, 1));
+    g.sphere(T(0, 0, 0, 0.7, 0.55, 0.7), fluff, 12, 8);
+    for (const q of fibPoints(10)) g.sphere(T(q[0] * 0.55, q[1] * 0.4, q[2] * 0.55, 0.34, 0.3, 0.34), fluff, 8, 6);
+    for (const sx of [-1, 1]) g.sphere(T(sx * 0.2, 0.08, 0.72, 0.06, 0.09, 0.04), COL.eye, 6, 4);
+    g.arc(T(0, -0.08, 0.74, 1, 1, 1), COL.eye, 0.07, 0.016, Math.PI + 0.4, TAU - 0.4, 8, 4);
+    Models.candy = g.mesh();
+  }
+  // ざあざあぐも：灰色がかった青い雨ぐも（ねむそうな目）
+  {
+    const g = new Geo();
+    const cl = (p) => mixc(hex(0x5d6a8e), hex(0xb6c2dc), clamp(p[1] * 0.6 + 0.5, 0, 1));
+    g.sphere(T(0, 0, 0, 1.15, 0.6, 0.85), cl, 14, 8);
+    for (const [x, y, z, r] of [[-0.75, 0.15, 0, 0.6], [0.75, 0.1, 0.05, 0.55], [-0.2, 0.45, 0, 0.62], [0.35, 0.4, -0.1, 0.5]]) g.sphere(T(x, y, z, r, r * 0.9, r), cl, 10, 7);
+    for (const sx of [-1, 1]) g.arc(T(sx * 0.3, 0.05, 0.84, 1, 1, 1), COL.eye, 0.1, 0.022, Math.PI + 0.5, TAU - 0.5, 8, 4);
+    g.sphere(T(0, -0.18, 0.82, 0.08, 0.05, 0.03), COL.eye, 6, 4);
+    Models.rainCloud = g.mesh();
+  }
   // キャラ選びの台（白と黄色の まる台）
   Models.turntable = new Geo().cyl(T(0, -0.1, 0, 2.4, 0.4, 2.4), (p, n) => (n[1] > 0.5 ? (Math.floor((Math.atan2(p[2], p[0]) / TAU + 1) * 12) % 2 ? hex(0xfff3dc) : hex(0xffd166)) : hex(0xd8a03a)), 36).mesh();
   Models.bubble = new Geo().sphere(T(0, 0, 0, 1, 1, 1), WHITE, 18, 12).mesh();
@@ -4370,19 +4434,35 @@ const Fx = {
 };
 
 // ===== 62_chars.js =====
-// キャラクター 8人（ころんの空島アドベンチャーのなかまと、新しい2人）。重さで性能が少しちがう（50_kart.js の WEIGHT）
+// キャラクター 8人（ころんの空島アドベンチャーのなかまと、新しい2人）
+// 性能は 重さ（50_kart.js の WEIGHT）が もと。そこへ キャラごとの少しの ちがい（st）と「とくいわざ」（sp）を足す
+//   st: { acc 加速, top 最高速, hand 曲がり, mass 重さ, off オフロード（草・砂で おそくなる分を何倍にするか。小さいほど強い）} はすべて 倍率
+//   sp: とくいわざの名前（50_kart.js・70_items.js で使う）
 // build(g, X)：運転する人の形を g に足す。X(m) はキャラの足もと基準の行列を、カートの席に置く行列に直す
 //   キャラの基準：足もとが原点、前が +z、背の高さ 1.4 くらい（scale で調整）
 const CHARS = [
-  { name: 'ころん', weight: 1, main: hex(0xff8a3a), acc: hex(0x23b3a4), ui: '#ff9a4a', desc: 'まるくて げんきな 空島の子', scale: 0.72, build: buildKoronDriver },
-  { name: 'もこもこ', weight: 1, main: hex(0x9c7fe0), acc: hex(0xff9ec4), ui: '#a486e6', desc: 'ふわふわ むらさき。じつは のんびりや', scale: 0.66, build: buildMokoDriver },
-  { name: 'ぴょんまる', weight: 0, main: hex(0x5fcf6f), acc: hex(0xffd166), ui: '#6fcf7f', desc: 'はねるのが だいすき。かるくて すばしこい', scale: 0.85, build: buildPyonDriver },
-  { name: 'トゲコロ', weight: 2, main: hex(0x5a5e7a), acc: hex(0xfff3c4), ui: '#6c7090', desc: 'トゲトゲで おもたい。ぶつかりに つよい', scale: 0.7, build: buildTogeDriver },
-  { name: 'ゆきだるん', weight: 2, main: hex(0x9fd8ff), acc: hex(0x2f7fc4), ui: '#8fd3ff', desc: '雪の島から来た。さむいのは へっちゃら', scale: 0.5, build: buildSnowDriver },
-  { name: 'ホーロック', weight: 2, main: hex(0x4d4f96), acc: hex(0xd8b25e), ui: '#5d5fae', desc: 'ねじまきフクロウ。ボスの ほこり', scale: 0.33, build: buildOwlDriver },
-  { name: 'わたぐも', weight: 0, main: hex(0x7fc4f0), acc: hex(0xffb3c8), ui: '#7fc4f0', desc: 'くもの ひつじ。風にのって ふわっと走る', scale: 0.74, build: buildCloudSheepDriver },
-  { name: 'てんとん', weight: 1, main: hex(0xe8463c), acc: hex(0x2a2a38), ui: '#ff6b5e', desc: 'ななつぼしの てんとう虫。まがるのが じょうず', scale: 0.78, build: buildLadybugDriver },
+  { name: 'ころん', weight: 1, main: hex(0xff8a3a), acc: hex(0x23b3a4), ui: '#ff9a4a', desc: 'まるくて げんきな 空島の子', scale: 0.72, build: buildKoronDriver,
+    st: { acc: 1, top: 1, hand: 1.02, mass: 1, off: 1 }, sp: 'spark', spName: 'ひばな名人', spDesc: 'ドリフトの火花が はやく たまる' },
+  { name: 'もこもこ', weight: 1, main: hex(0x9c7fe0), acc: hex(0xff9ec4), ui: '#a486e6', desc: 'ふわふわ むらさき。じつは のんびりや', scale: 0.66, build: buildMokoDriver,
+    st: { acc: 1.03, top: 0.997, hand: 1, mass: 1.05, off: 0.95 }, sp: 'fluffy', spName: 'ふわふわクッション', spDesc: '当てられても すぐに 立ちなおる' },
+  { name: 'ぴょんまる', weight: 0, main: hex(0x5fcf6f), acc: hex(0xffd166), ui: '#6fcf7f', desc: 'はねるのが だいすき。かるくて すばしこい', scale: 0.85, build: buildPyonDriver,
+    st: { acc: 1.02, top: 1.003, hand: 1, mass: 1, off: 1 }, sp: 'trick', spName: 'ぴょんぴょんトリック', spDesc: 'ジャンプ台のトリックで 長く ダッシュ' },
+  { name: 'トゲコロ', weight: 2, main: hex(0x5a5e7a), acc: hex(0xfff3c4), ui: '#6c7090', desc: 'トゲトゲで おもたい。ぶつかりに つよい', scale: 0.7, build: buildTogeDriver,
+    st: { acc: 1, top: 0.995, hand: 1, mass: 1, off: 1 }, sp: 'spiky', spName: 'トゲトゲよろい', spDesc: 'ぷにぷにトラップを トゲで わって すすむ' },
+  { name: 'ゆきだるん', weight: 2, main: hex(0x9fd8ff), acc: hex(0x2f7fc4), ui: '#8fd3ff', desc: '雪の島から来た。さむいのは へっちゃら', scale: 0.5, build: buildSnowDriver,
+    st: { acc: 1.04, top: 0.998, hand: 1.03, mass: 1, off: 1 }, sp: 'ice', spName: 'こおりの足', spDesc: '氷の上でも すべらず ぐんぐん 進む' },
+  { name: 'ホーロック', weight: 2, main: hex(0x4d4f96), acc: hex(0xd8b25e), ui: '#5d5fae', desc: 'ねじまきフクロウ。ボスの ほこり', scale: 0.33, build: buildOwlDriver,
+    st: { acc: 0.97, top: 1.004, hand: 0.98, mass: 1.25, off: 1 }, sp: 'heavy', spName: 'どっしりボディ', spDesc: 'とても おもくて 押し負けない。ぶつかっても おそくならない' },
+  { name: 'わたぐも', weight: 0, main: hex(0x7fc4f0), acc: hex(0xffb3c8), ui: '#7fc4f0', desc: 'くもの ひつじ。風にのって ふわっと走る', scale: 0.74, build: buildCloudSheepDriver,
+    st: { acc: 1, top: 1.005, hand: 0.98, mass: 1, off: 1 }, sp: 'float', spName: 'ふんわりジャンプ', spDesc: '空中で ふわっと 長く うかぶ' },
+  { name: 'てんとん', weight: 1, main: hex(0xe8463c), acc: hex(0x2a2a38), ui: '#ff6b5e', desc: 'ななつぼしの てんとう虫。まがるのが じょうず', scale: 0.78, build: buildLadybugDriver,
+    st: { acc: 1, top: 1.003, hand: 1.06, mass: 1, off: 0.6 }, sp: 'grip', spName: 'はっぱの上も へっちゃら', spDesc: '草や 砂の上でも おそくなりにくい' },
 ];
+// 重さ × キャラのちがい = 走りの性能（カートを作るとき1回だけ。物理は k.wt を読む）
+function kartStats(ch) {
+  const w = WEIGHT[ch.weight], s = ch.st;
+  return { name: w.name, acc: w.acc * s.acc, top: w.top * s.top, hand: w.hand * s.hand, mass: w.mass * s.mass, off: s.off, sp: ch.sp };
+}
 
 // カートの席の位置（キャラの足もとを ここへ）
 const SEAT = [0, 0.64, -0.2];
@@ -4599,8 +4679,8 @@ function setupAI(k, rng, cls) {
 const _al = { d: 0, u: 0 };
 function aiFill(k, dt) {
   const A = k.ai, I = k.inp, N = Track.N, st = Track.step;
-  I.item = false;
   if (Race.state === 'countdown') {
+    I.item = false;
     // スタートダッシュ：うまい CPU は「2」が消えるころに踏む
     const left = Race.cdT;
     I.accel = (A.startSkill < 0.5 && left < 0.9) || (A.startSkill >= 0.5 && left < 0.4) ? 1 : 0;
@@ -4613,7 +4693,9 @@ function aiFill(k, dt) {
   const look = Math.round(clamp(4 + sp * 0.4 - Math.abs(Track.curv[Track.wrap(i + 6)]) * 120, 4, 15) / st);
   const j = Track.wrap(i + look);
   const wob = Math.sin(k.prog * A.wobF + A.wobP) * A.wobA;
-  let off = Track.line[j] * Track.w[j] * A.lineK + wob;
+  // わたあめで 前が見えにくい：ふらふらする
+  const blind = k.candyT > 0 ? Math.sin(k.prog * 0.12 + A.wobP) * 2.4 : 0;
+  let off = Track.line[j] * Track.w[j] * A.lineK + wob + blind;
   // 前のカートをよける
   if (A.sideT > 0) A.sideT -= dt; else A.side = 0;
   Track.local(k.x, k.z, i, _al);
@@ -4708,56 +4790,121 @@ function aiFill(k, dt) {
 
   I.steer = steer; I.accel = accel; I.brake = brake; I.drift = drift;
   // ---- アイテム ----
-  if (k.item && !k.roll) {
-    A.itemWait -= dt;
-    if (A.itemWait <= 0 && aiWantsItem(k)) { I.item = true; A.itemWait = 0.8 + Race.rng() * 2.5; }
-  } else A.itemWait = 0.6 + Race.rng() * 2.0;
+  aiItem(k, A, I, dt);
+}
+
+// 自分のまわりの ようす：前（back = false）／うしろ（back = true）の 道のり minD〜maxD に いる人の数
+function aiNear(k, minD, maxD, back) {
+  let n = 0;
+  for (const o of Race.karts) {
+    if (o === k || o.rescue) continue;
+    const dp = back ? k.prog - o.prog : o.prog - k.prog;
+    if (dp > minD && dp < maxD) n++;
+  }
+  return n;
+}
+// 自分をねらって飛んでくる物があるか（ねらいぼし・うしろから来る玉・わたあめ）
+function aiThreat(k) {
+  for (const it of Items.list) {
+    if (it.owner === k) continue;
+    if (it.type === 'star' && it.target === k) return true;
+    if (it.type === 'ball' || it.type === 'candy') {
+      const dx = it.x - k.x, dz = it.z - k.z;
+      if (dx * dx + dz * dz < 18 * 18 && fromBehind(k, it)) return true;
+    }
+  }
+  return false;
+}
+function aiItem(k, A, I, dt) {
+  // うしろに持っている：守りながら、いいところで はなす
+  if (k.holdT > 0) {
+    A.holdLeft = (A.holdLeft || 0) - dt;
+    let release = A.holdLeft <= 0;
+    if (k.item === 'ball' || k.item === 'candy') release = release || aiNear(k, 4, 32, false) > 0;
+    if (k.item === 'trap') release = release || (aiNear(k, 3, 9, true) > 0 && A.holdLeft < 3);
+    I.item = !release;
+    if (release) A.itemWait = 0.5 + Race.rng() * 1.5;
+    return;
+  }
+  I.item = false;
+  if (!k.item || k.roll) { A.itemWait = 0.6 + Race.rng() * 2.0; return; }
+  // 飛んでくる物には バリアで そなえる
+  if (k.item === 'barrier' && aiThreat(k)) { I.item = true; return; }
+  A.itemWait -= dt;
+  if (A.itemWait > 0 || !aiWantsItem(k)) return;
+  I.item = true;
+  A.itemWait = 0.8 + Race.rng() * 2.5;
+  // 上の順位や うしろに人がいるときは、すぐ使わずに うしろに持って守る
+  A.holdLeft = 0;
+  if (ITEM_HOLD[k.item] && (k.rank <= 3 || aiNear(k, 2, 20, true) > 0) && Race.rng() < 0.7) A.holdLeft = 3 + Race.rng() * 6;
 }
 
 function aiWantsItem(k) {
   switch (k.item) {
-    case 'dash': return Math.abs(Track.curv[Track.wrap(k.ti + 15)]) < 0.02 || k.surf >= 2;
-    case 'ball': {
-      // 前の近くに だれかいる
-      for (const o of Race.karts) {
-        if (o === k) continue;
-        const dp = o.prog - k.prog;
-        if (dp > 3 && dp < 45) return true;
-      }
-      return Race.rng() < 0.01;
-    }
-    case 'trap': {
-      for (const o of Race.karts) { const dp = k.prog - o.prog; if (o !== k && dp > 2 && dp < 25) return true; }
-      return Race.rng() < 0.01;
-    }
+    case 'dash': case 'dash3': return (Math.abs(Track.curv[Track.wrap(k.ti + 15)]) < 0.02 || k.surf >= 2) && k.grounded;
+    case 'ball': case 'candy':
+      // 前の近くに だれかいる（うしろを守るために 持つことも ある。aiItem）
+      return aiNear(k, 3, k.item === 'candy' ? 55 : 45, false) > 0 || Race.rng() < 0.01;
+    case 'trap': return aiNear(k, 2, 25, true) > 0 || Race.rng() < 0.01;
+    case 'triple':
+      // まずは まわりに出して守る。投げるのは前に人がいるとき（最後の1つは 守りに のこす）
+      if (!k.orbitOn) return true;
+      return k.itemN > 1 && aiNear(k, 3, 35, false) > 0;
     case 'star': return k.rank > 1;
     case 'barrier': return Race.rng() < 0.02;
+    case 'rain': return k.rank > 1;
+    case 'warp':
+      // 地面の上で、先が ゆるいところで使う
+      if (!k.grounded || k.drift) return false;
+      return Math.abs(Track.curv[Track.wrap(k.ti + 4)]) < 0.03;
   }
   return true;
 }
 
 // ===== 70_items.js =====
-// アイテム：くじ箱（アイテムボックス）・5種類のアイテム・飛んでいく物
+// アイテム：くじ箱（アイテムボックス）・10種類のアイテム・飛んでいく物
 // くじの中身と当たり判定は Race.rng（種つきの乱数）だけを使う（同じ種なら、どの端末でも同じ結果になる）
+// 通信対戦の巻き戻し（Race.save / load）に入るのは「カートの値（数・文字）」と Items.list だけ。
+//   そのため、アイテムの状態は かならず どちらかに持つ（Items.list の中身は 数・文字と owner / target だけ）
 const ITEM_DEFS = {
   dash: { name: 'ダッシュどんぐり', short: 'ダッシュ', col: '#c98a3e' },
+  dash3: { name: 'どんぐり みっつ', short: 'どんぐり×3', col: '#b57a34' },
   ball: { name: 'ころころ玉', short: 'ころころ', col: '#ff7fa8' },
+  triple: { name: 'みつごだま', short: 'みつごだま', col: '#6fb8ff' },
   trap: { name: 'ぷにぷにトラップ', short: 'ぷにぷに', col: '#3fbf7f' },
+  candy: { name: 'もくもく わたあめ', short: 'わたあめ', col: '#ffb3d9' },
   star: { name: 'ねらいぼし', short: 'ねらいぼし', col: '#ffd84a' },
   barrier: { name: 'ほしのバリア', short: 'バリア', col: '#8fd3ff' },
+  rain: { name: 'ざあざあぐも', short: 'ざあざあ', col: '#7f8fb8' },
+  warp: { name: 'そよかぜの はね', short: 'はね', col: '#bff0e0' },
 };
-const ITEM_KEYS = ['dash', 'ball', 'trap', 'star', 'barrier'];
+// この順番は通信対戦のハッシュにも使う（ならびを変えるときは 両方の端末で同じ版に）
+const ITEM_KEYS = ['dash', 'dash3', 'ball', 'triple', 'trap', 'candy', 'star', 'barrier', 'rain', 'warp'];
+// 押しっぱなしで うしろに持てるアイテム
+const ITEM_HOLD = { ball: 1, trap: 1, candy: 1 };
+// いくつ使えるか
+const ITEM_COUNT = { dash3: 3, triple: 3 };
 const ROLL_T = 1.1;      // くじが回る時間
 const BOX_BACK = 2.2;    // 取られた箱がもどるまで
+const RAIN_T = 4.0;      // ざあざあぐもの雨の長さ
+const CANDY_T = 4.5;     // わたあめが 前を ふさぐ長さ
+const WARP_D = 52;       // そよかぜのはねで進む道のり（中心線にそって）
+const ORBIT_R = 1.9;     // みつごだまが回る半径
 
-// 順位に応じた出やすさ（r: 0 = 1位、1 = 最下位）
+// 順位に応じた出やすさ（r: 0 = 1位、1 = 最下位）。上位は守り・わな、下位は追い上げ用が出やすい
 function itemOdds(r, first) {
+  const mid = 1 - Math.abs(r - 0.5) * 2; // まん中の順位ほど 1
   return {
-    dash: 0.12 + 0.38 * r,
-    ball: 0.32 - 0.1 * r,
-    trap: 0.36 - 0.3 * r,
-    star: first ? 0 : 0.06 + 0.22 * r,
-    barrier: 0.04 + 0.16 * r,
+    dash: 0.1 + 0.2 * r,
+    dash3: Math.max(0, 0.24 * r - 0.06),
+    ball: 0.3 - 0.14 * r,
+    triple: 0.05 + 0.09 * mid,
+    trap: 0.34 - 0.3 * r,
+    candy: 0.05 + 0.07 * mid,
+    star: first ? 0 : 0.05 + 0.14 * r,
+    barrier: 0.03 + 0.1 * r,
+    rain: first || r < 0.45 ? 0 : (r - 0.45) * 0.26,
+    warp: Math.max(0, (r - 0.35) * 0.2),
   };
 }
 function drawItem(k) {
@@ -4767,12 +4914,42 @@ function drawItem(k) {
   let sum = 0;
   for (const key of ITEM_KEYS) sum += o[key];
   let x = Race.rng() * sum;
-  for (const key of ITEM_KEYS) { x -= o[key]; if (x <= 0) return key; }
+  for (const key of ITEM_KEYS) { if (o[key] <= 0) continue; x -= o[key]; if (x <= 0) return key; }
   return 'dash';
 }
+// 物を使い切ったら 手ばなす
+function itemSpent(k) {
+  k.itemN--;
+  if (k.itemN <= 0) { k.item = null; k.itemN = 0; k.holdT = 0; k.orbitOn = 0; }
+}
+// うしろに持っていた物を落とす（当てられた・落ちた）：トラップはその場に残る。ほかは なくなる
+function dropHeld(k) {
+  if (!k.item) return;
+  const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
+  if (k.item === 'trap') Items.list.push({ type: 'trap', x: k.x - fx * 1.8, y: k.y + 0.3, z: k.z - fz * 1.8, yaw: k.yaw, spd: 0, vy: 0, life: 45, owner: k, age: 0 });
+  else Fx.burst(k.x - fx * 1.6, k.y + 0.5, k.z - fz * 1.6, [1, 0.8, 0.9], 8, 3);
+  itemSpent(k);
+}
+// みつごだまを ぜんぶ消す（落ちたとき）
+function clearOrbit(k) {
+  for (const it of Items.list) if (it.type === 'orbit' && it.owner === k) it.dead = true;
+  if (k.item === 'triple') { k.item = null; k.itemN = 0; }
+  k.orbitOn = 0;
+}
+// まわりの玉が1つ なくなった
+function orbitLost(k) {
+  if (!k || k.item !== 'triple') return;
+  itemSpent(k);
+}
+// 物が うしろから来たか（持っている物で ふせげる）
+function fromBehind(k, it) {
+  return (it.x - k.x) * Math.sin(k.yaw) + (it.z - k.z) * Math.cos(k.yaw) < 0.3;
+}
+// 飛んでくる物（玉・星・わたあめ）か
+const ITEM_SHOT = { ball: 1, star: 1, candy: 1 };
 
 const Items = {
-  list: [],          // 飛んでいる物・置いた物 {type, x, y, z, yaw, spd, vy, ti, life, owner, target}
+  list: [],          // 飛んでいる物・置いた物 {type, x, y, z, yaw, spd, vy, ti, life, owner, target, a}
   reset() { this.list.length = 0; for (const b of Track.boxes) b.gone = 0; },
 
   // くじ箱にふれたか
@@ -4795,44 +4972,76 @@ const Items = {
     for (const k of Race.karts) {
       if (k.roll > 0) {
         k.roll -= dt;
-        if (k.roll <= 0) { k.roll = 0; k.item = k.rollItem; k.itemN = 1; if (k === Race.player) Sound.play('itemget'); }
+        if (k.roll <= 0) { k.roll = 0; k.item = k.rollItem; k.itemN = ITEM_COUNT[k.item] || 1; k.orbitOn = 0; if (k === Race.player) Sound.play('itemget'); }
       }
     }
     const L = this.list;
     for (let n = L.length - 1; n >= 0; n--) {
       const it = L[n];
+      if (it.dead) continue;
       it.life -= dt;
       it.age = (it.age || 0) + dt;
       if (it.type === 'ball') this.moveBall(it, dt);
       else if (it.type === 'star') this.moveStar(it, dt);
       else if (it.type === 'trap') this.settle(it, dt);
-      // カートに当たる
-      if (!it.dead) {
-        for (const k of Race.karts) {
-          if (k.rescue) continue;
-          if (k === it.owner && it.age < 0.6) continue;
-          if (it.type === 'star' && it.target && k !== it.target && it.age < 4) continue; // ねらった相手だけ
-          const dx = k.x - it.x, dy = k.y + 0.5 - it.y, dz = k.z - it.z;
-          const rr = it.type === 'trap' ? 1.5 : 1.45;
-          if (dx * dx + dz * dz < rr * rr && Math.abs(dy) < 1.8) {
-            if (k.starT > 0) { it.dead = true; Fx.burst(it.x, it.y, it.z, [1, 1, 1], 8, 4); break; }
-            const hit = spinOut(k, it.type === 'star' ? 1.4 : 1.1, it.owner);
-            if (it.type === 'star' && hit) { k.vy = 6; k.grounded = false; }
-            it.dead = true;
-            Fx.burst(it.x, it.y, it.z, it.type === 'trap' ? [0.5, 1, 0.7] : [1, 0.8, 0.5], 12, 5);
+      else if (it.type === 'orbit') this.moveOrbit(it, dt);
+      else if (it.type === 'candy') this.moveCandy(it, dt);
+      if (it.dead) continue;
+      // 飛んでくる物と、わな・まわりの玉が ぶつかったら 両方消える
+      if (ITEM_SHOT[it.type]) {
+        for (const o of L) {
+          if (o === it || o.dead || (o.type !== 'trap' && o.type !== 'orbit')) continue;
+          if (o.type === 'orbit' && o.owner === it.owner) continue;
+          if ((o.x - it.x) ** 2 + (o.z - it.z) ** 2 < 2.2 && Math.abs(o.y - it.y) < 2) {
+            it.dead = o.dead = true;
+            if (o.type === 'orbit') orbitLost(o.owner);
+            Fx.burst(o.x, o.y + 0.4, o.z, o.type === 'trap' ? [0.5, 1, 0.7] : [0.6, 0.8, 1], 10, 4);
+            if (o.owner === Race.player || it.owner === Race.player) Sound.play('block');
             break;
           }
         }
+        if (it.dead) continue;
       }
-      // 玉とわなが ぶつかったら 両方消える
-      if (!it.dead && it.type !== 'trap') {
-        for (const o of L) {
-          if (o === it || o.dead || o.type !== 'trap') continue;
-          if ((o.x - it.x) ** 2 + (o.z - it.z) ** 2 < 2.2) { it.dead = o.dead = true; Fx.burst(o.x, o.y + 0.4, o.z, [0.5, 1, 0.7], 10, 4); }
+      // カートに当たる
+      for (const k of Race.karts) {
+        if (k.rescue) continue;
+        if (k === it.owner && (it.age < 0.6 || it.type === 'orbit')) continue;
+        if (it.type === 'star' && it.target && k !== it.target && it.age < 4) continue; // ねらった相手だけ
+        const dx = k.x - it.x, dy = k.y + 0.5 - it.y, dz = k.z - it.z;
+        const rr = it.type === 'trap' ? 1.5 : it.type === 'candy' ? 1.7 : 1.45;
+        if (dx * dx + dz * dz >= rr * rr || Math.abs(dy) >= 1.8) continue;
+        it.dead = true;
+        if (it.type === 'orbit') orbitLost(it.owner);
+        if (k.starT > 0) { Fx.burst(it.x, it.y, it.z, [1, 1, 1], 8, 4); break; }
+        // うしろに持っている物で ふせぐ
+        if (k.holdT > 0 && it.type !== 'trap' && fromBehind(k, it)) {
+          k.holdT = 0; itemSpent(k);
+          Fx.burst(it.x, it.y, it.z, [1, 0.9, 0.6], 12, 4);
+          if (k === Race.player || it.owner === Race.player) Sound.play('block');
+          break;
         }
+        // トゲコロは ぷにぷにトラップを トゲで わる
+        if (it.type === 'trap' && k.wt.sp === 'spiky') {
+          k.spd *= 0.92;
+          Fx.burst(it.x, it.y + 0.4, it.z, [0.5, 1, 0.7], 14, 6);
+          if (k === Race.player) Sound.play('pop');
+          break;
+        }
+        if (it.type === 'candy') {
+          // わたあめ：くるくる回らないが、前が見えにくくなる（見えにくいのは当たった人の画面だけ）
+          if (k.hitCool <= 0) { k.candyT = CANDY_T; k.spd *= 0.82; k.squash = 0.85; if (k.drift) endDrift(k, false); }
+          Fx.burst(it.x, it.y, it.z, [1, 0.75, 0.9], 16, 5);
+          if (k === Race.player || it.owner === Race.player) Sound.play('candy');
+          break;
+        }
+        const hit = spinOut(k, it.type === 'star' ? 1.4 : 1.1, it.owner);
+        if (it.type === 'star' && hit) { k.vy = 6; k.grounded = false; }
+        Fx.burst(it.x, it.y, it.z, it.type === 'trap' ? [0.5, 1, 0.7] : it.type === 'orbit' ? [0.6, 0.8, 1] : [1, 0.8, 0.5], 12, 5);
+        break;
       }
-      if (it.life <= 0 || it.dead) L.splice(n, 1);
+      if (it.life <= 0 && !it.dead) { it.dead = true; if (it.type === 'orbit') orbitLost(it.owner); }
     }
+    for (let n = L.length - 1; n >= 0; n--) if (L[n].dead) L.splice(n, 1);
   },
   // 地面にそって転がる。壁で はね返る。がけから落ちたら消える
   _g: { y: 0, nx: 0, ny: 1, nz: 0, surf: 0, i: 0, d: 0, onRoad: false, ramp: null },
@@ -4842,7 +5051,10 @@ const Items = {
     it.x += fx * it.spd * dt; it.z += fz * it.spd * dt;
     it.roll = (it.roll || 0) + it.spd * dt / 0.55;
     this.ground(it, dt, 0.55);
-    // 壁：中心線から見て はみ出したら 向きを折り返す
+    this.walls(it, fx, fz);
+  },
+  // 壁：中心線から見て はみ出したら 向きを折り返す。木や塔でも はね返る
+  walls(it, fx, fz) {
     const i = Track.nearest(it.x, it.z, it.y);
     if (i >= 0) {
       const l = Track.local(it.x, it.z, i, this._l);
@@ -4893,33 +5105,83 @@ const Items = {
     it.y += (ty - it.y) * Math.min(1, dt * 5);
     it.spin = (it.spin || 0) + dt * 10;
   },
+  // みつごだま：持ち主のまわりを回る
+  moveOrbit(it, dt) {
+    const k = it.owner;
+    if (!k || k.rescue || k.item !== 'triple') { it.dead = true; return; }
+    it.a += dt * 4.2;
+    it.x = k.x + Math.sin(it.a) * ORBIT_R; it.z = k.z + Math.cos(it.a) * ORBIT_R; it.y = k.y + 0.55;
+    it.roll = (it.roll || 0) + dt * 9;
+  },
+  // わたあめ：道の中心線へ少しずつ寄りながら、ふわふわ前へ。壁では はね返る
+  moveCandy(it, dt) {
+    it.ti = Track.nearestNear(it.x, it.z, it.ti, 10, 40);
+    const p = Track.pointAt(it.ti + 10, 0);
+    const want = Math.atan2(p[0] - it.x, p[2] - it.z);
+    it.yaw += clamp(angDiff(it.yaw, want), -1.4 * dt, 1.4 * dt);
+    const fx = Math.sin(it.yaw), fz = Math.cos(it.yaw);
+    it.x += fx * it.spd * dt; it.z += fz * it.spd * dt;
+    const g = Track.ground(it.x, it.z, it.y, this._g);
+    const gy = g ? g.y : it.y - 1.1;
+    it.y += (gy + 1.1 - it.y) * Math.min(1, dt * 6);
+    this.walls(it, fx, fz);
+    it.spin = (it.spin || 0) + dt * 2;
+  },
 };
 
-// アイテムを使う（kartStep から。押した瞬間）
+// アイテムを使う（kartStep から。押した瞬間・持っていた物をはなした瞬間）
+const _wg = { y: 0, nx: 0, ny: 1, nz: 0, surf: 0, i: 0, d: 0, onRoad: false, ramp: null };
+const _wl = { d: 0, u: 0 };
 function useItem(k) {
   if (!k.item || k.roll) return;
   const type = k.item;
   const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
   const me = k === Race.player;
   switch (type) {
-    case 'dash':
+    case 'dash': case 'dash3':
       k.boostT = Math.max(k.boostT, 1.35); k.boostK = 1;
       k.spd = Math.max(k.spd, kartTop(k) * 1.15);
       if (me) Sound.play('dash');
       break;
     case 'ball':
-      Items.list.push({ type: 'ball', x: k.x + fx * 2.2, y: k.y + 0.6, z: k.z + fz * 2.2, yaw: k.yaw, spd: Math.max(k.spd + 14, 34), vy: 0, life: 7, owner: k });
+      Items.list.push({ type: 'ball', x: k.x + fx * 2.2, y: k.y + 0.6, z: k.z + fz * 2.2, yaw: k.yaw, spd: Math.max(k.spd + 14, 34), vy: 0, life: 7, owner: k, age: 0 });
       if (me) Sound.play('throw');
       break;
     case 'trap':
-      Items.list.push({ type: 'trap', x: k.x - fx * 2.4, y: k.y + 0.3, z: k.z - fz * 2.4, yaw: k.yaw, spd: 0, vy: 0, life: 45, owner: k });
+      Items.list.push({ type: 'trap', x: k.x - fx * 2.4, y: k.y + 0.3, z: k.z - fz * 2.4, yaw: k.yaw, spd: 0, vy: 0, life: 45, owner: k, age: 0 });
       if (me) Sound.play('trap');
+      break;
+    case 'triple': {
+      if (!k.orbitOn) {
+        // 1回目：3つの玉が まわりを回りはじめる（うしろや横から来た物を ふせぐ）
+        k.orbitOn = 1;
+        for (let n = 0; n < 3; n++) Items.list.push({ type: 'orbit', x: k.x, y: k.y + 0.55, z: k.z, yaw: 0, spd: 0, vy: 0, a: k.yaw + n * TAU / 3, life: 40, owner: k, age: 0 });
+        if (me) Sound.play('triple');
+        return;
+      }
+      // 2回目から：いちばん前にある玉を 前へ投げる
+      let best = null, bd = -Infinity;
+      for (const it of Items.list) {
+        if (it.type !== 'orbit' || it.owner !== k || it.dead) continue;
+        const d = (it.x - k.x) * fx + (it.z - k.z) * fz;
+        if (d > bd) { bd = d; best = it; }
+      }
+      if (best) {
+        best.type = 'ball'; best.x = k.x + fx * 2.2; best.z = k.z + fz * 2.2; best.y = k.y + 0.6;
+        best.yaw = k.yaw; best.spd = Math.max(k.spd + 14, 34); best.vy = 0; best.life = 7; best.age = 0; best.roll = 0;
+        if (me) Sound.play('throw');
+      }
+      break;
+    }
+    case 'candy':
+      Items.list.push({ type: 'candy', x: k.x + fx * 2.4, y: k.y + 1.1, z: k.z + fz * 2.4, yaw: k.yaw, spd: Math.max(k.spd + 9, 30), vy: 0, life: 6, owner: k, age: 0, ti: k.ti });
+      if (me) Sound.play('throw');
       break;
     case 'star': {
       // 1つ前の順位の相手をねらう（いなければ まっすぐ）
       let target = null;
       for (const o of Race.karts) if (o.rank === k.rank - 1) target = o;
-      Items.list.push({ type: 'star', x: k.x + fx * 2, y: k.y + 1.4, z: k.z + fz * 2, yaw: k.yaw, spd: Math.max(k.spd + 12, 38), vy: 0, life: 9, owner: k, target, ti: k.ti });
+      Items.list.push({ type: 'star', x: k.x + fx * 2, y: k.y + 1.4, z: k.z + fz * 2, yaw: k.yaw, spd: Math.max(k.spd + 12, 38), vy: 0, life: 9, owner: k, target, ti: k.ti, age: 0 });
       if (me) Sound.play('star');
       break;
     }
@@ -4927,13 +5189,50 @@ function useItem(k) {
       k.starT = 6;
       if (me) Sound.play('barrier');
       break;
+    case 'rain': {
+      // 自分より前の みんなの上に 雨ぐも：しばらく おそくなる（バリア中・ゴールした人は へっちゃら）
+      let hitMe = false;
+      for (const o of Race.karts) {
+        if (o === k || o.rank >= k.rank || o.finished || o.rescue || o.starT > 0) continue;
+        o.rainT = RAIN_T;
+        o.spd *= 0.9;
+        if (o.drift) endDrift(o, false);
+        if (o === Race.player) hitMe = true;
+      }
+      if (me || hitMe) Sound.play('rain');
+      break;
+    }
+    case 'warp': {
+      // 少し先の道（中心線）へ ふわっと とぶ。着く所に道がなければ 近くする
+      const D = Math.round(WARP_D / Track.step);
+      let j = -1;
+      for (let s = D; s >= D * 0.4; s -= 2) {
+        const c = Track.wrap(k.ti + s);
+        const g = Track.ground(Track.px[c], Track.pz[c], Track.py[c] + 1, _wg);
+        if (g && g.onRoad && Math.abs(g.y - Track.py[c]) < 1.5) { j = c; break; }
+      }
+      if (j < 0) { k.boostT = Math.max(k.boostT, 1.0); k.boostK = 1; break; }
+      Fx.burst(k.x, k.y + 0.8, k.z, [0.75, 1, 0.9], 16, 6);
+      Track.local(k.x, k.z, k.ti, _wl);
+      const lim = Math.max(0, Track.w[j] - 2);
+      const p = Track.pointAt(j, clamp(_wl.d, -lim, lim));
+      if (k.drift) endDrift(k, false);
+      k.x = p[0]; k.z = p[2]; k.y = p[1] + 0.9; k.yaw = Track.yaw[j];
+      k.ox = k.x; k.oy = k.y; k.oz = k.z; k.oyaw = k.yaw;
+      k.grounded = false; k.vy = 1.5; k.airT = 0; k.hop = false; k.onRamp = null; k.ix = k.iz = 0;
+      k.spd = Math.max(k.spd, kartTop(k) * 0.95);
+      k.warpT = 1.0; k.safeI = j;
+      Fx.burst(k.x, k.y + 0.8, k.z, [0.75, 1, 0.9], 16, 6);
+      if (me) { Sound.play('warp'); Cam.snapNext = true; }
+      break;
+    }
   }
-  k.itemN--;
-  if (k.itemN <= 0) { k.item = null; k.itemN = 0; }
+  itemSpent(k);
 }
 
 // ---- 描く ----
 const BOX_GHOST = [1, 1, 1];
+function inMenu() { return Game.state === 'chars' || Game.state === 'class' || Game.state === 'course'; }
 function drawItems(t) {
   for (const b of Track.boxes) {
     if (b.gone > 0) {
@@ -4946,6 +5245,37 @@ function drawItems(t) {
     if (it.type === 'ball') drawMesh(Models.ball, Tt(it.x, it.y, it.z, 1, 1, 1, it.yaw, it.roll || 0));
     else if (it.type === 'trap') { const w = 1 + Math.sin(t * 6 + it.x) * 0.06; drawMesh(Models.trap, Tt(it.x, it.y, it.z, w, 2 - w, w, it.yaw)); }
     else if (it.type === 'star') drawMesh(Models.star, Tt(it.x, it.y, it.z, 1, 1, 1, it.spin || 0), WHITE, 0.6);
+    else if (it.type === 'orbit') {
+      // 持ち主の描く位置（補ったもの）に合わせる
+      const k = it.owner, p = k ? kartPos(k) : null;
+      const x = p ? p[0] + Math.sin(it.a) * ORBIT_R : it.x, z = p ? p[2] + Math.cos(it.a) * ORBIT_R : it.z, y = p ? p[1] + 0.55 + Math.sin(t * 5 + it.a) * 0.12 : it.y;
+      drawMesh(Models.ball3, Tt(x, y, z, 0.8, 0.8, 0.8, it.a, it.roll || 0));
+    } else if (it.type === 'candy') {
+      const w = 1 + Math.sin(t * 5 + it.x) * 0.08;
+      drawMesh(Models.candy, Tt(it.x, it.y + Math.sin(t * 4) * 0.15, it.z, w, 2 - w, w, it.spin || 0));
+    }
+  }
+  // カートについている物：うしろに持っている物・雨ぐも・わたあめ
+  if (inMenu()) return;
+  for (const k of Race.karts) {
+    if (k.rescue && k.rescue.t < 0.9) continue;
+    const p = kartPos(k);
+    const fx = Math.sin(p[3]), fz = Math.cos(p[3]);
+    if (k.holdT > 0 && k.item) {
+      const sw = Math.sin(t * 9 + k.id) * 0.12;
+      const x = p[0] - fx * 1.75, z = p[2] - fz * 1.75;
+      if (k.item === 'ball') drawMesh(Models.ball, Tt(x, p[1] + 0.6 + sw * 0.5, z, 0.85, 0.85, 0.85, p[3], t * 3));
+      else if (k.item === 'trap') drawMesh(Models.trap, Tt(x, p[1] + 0.15, z, 0.75, 0.75 + sw * 0.3, 0.75, p[3]));
+      else if (k.item === 'candy') drawMesh(Models.candy, Tt(x, p[1] + 0.8 + sw * 0.5, z, 0.7, 0.7, 0.7, t));
+    }
+    if (k.rainT > 0) {
+      const s = Math.min(1, k.rainT * 2, (RAIN_T - k.rainT) * 4 + 0.3);
+      drawMesh(Models.rainCloud, Tt(p[0], p[1] + 3.1 + Math.sin(t * 3 + k.id) * 0.12, p[2], s, s, s, p[3]));
+    }
+    if (k.candyT > 0) {
+      const s = Math.min(1, k.candyT);
+      drawMesh(Models.candy, Tt(p[0] - fx * 0.2, p[1] + 1.45, p[2] - fz * 0.2, 0.75 * s, 0.5 * s, 0.75 * s, t * 0.5));
+    }
   }
 }
 function drawItemGlows(t) {
@@ -4956,6 +5286,8 @@ function drawItemGlows(t) {
   }
   for (const it of Items.list) {
     if (it.type === 'star') { Sprites.add(it.x, it.y, it.z, 2.4, 1, 1, 0.9, 0.4, 0.5); Fx.sparkle(it.x, it.y, it.z, [1, 0.9, 0.4]); }
+    else if (it.type === 'orbit') continue;
+    else if (it.type === 'candy') { Sprites.add(it.x, it.y, it.z, 2.2, 1, 1, 0.7, 0.85, 0.3); drawShadow(it.x, it.y, it.z, 0.8, 0.25); }
     else drawShadow(it.x, it.y, it.z, it.type === 'trap' ? 0.8 : 0.5, 0.3);
   }
   // 加速板の光
@@ -4964,6 +5296,50 @@ function drawItemGlows(t) {
     const p = Track.pointAt(r.i + Math.floor(k * r.len), r.d);
     Sprites.add(p[0], p[1] + 0.08, p[2], r.hw * 1.2, 5, 1, 0.8, 0.3, 0.55 * (1 - k));
   }
+  if (inMenu()) return;
+  for (const k of Race.karts) {
+    const p = kartPos(k);
+    // 雨つぶ（見た目だけなので Math.random でよい）
+    if (k.rainT > 0) {
+      for (let n = 0; n < 6; n++) {
+        const u = (t * 2.2 + n / 6 + k.id * 0.37) % 1;
+        const a = n * 2.4 + k.id;
+        Sprites.add(p[0] + Math.cos(a) * 0.9, p[1] + 2.7 - u * 2.6, p[2] + Math.sin(a) * 0.9, 0.13, 0, 0.55, 0.7, 1, 0.85 * (1 - u));
+      }
+      if (Math.random() < 0.02) Sprites.add(p[0], p[1] + 3.0, p[2], 3.5, 1, 0.9, 0.95, 1, 0.5); // ぴかっ
+    }
+    // そよかぜのはね：とんだあとの きらきら
+    if (k.warpT > 0) { Fx.sparkle(p[0], p[1] + 0.8, p[2], [0.75, 1, 0.9]); Sprites.add(p[0], p[1] + 0.8, p[2], 3 * k.warpT, 1, 0.7, 1, 0.9, 0.4 * k.warpT); }
+    // うしろに持っている物の光
+    if (k.holdT > 0 && k.item) {
+      const fx = Math.sin(p[3]), fz = Math.cos(p[3]);
+      Sprites.add(p[0] - fx * 1.75, p[1] + 0.6, p[2] - fz * 1.75, 1.3, 1, 1, 0.95, 0.7, 0.25);
+    }
+  }
+  drawCandyScreen(t);
+}
+// わたあめが当たった人の画面だけ：カメラのすぐ前に ふわふわを かさねる（物理には関係ない）
+const _cf = [0, 0, 0], _cr = [0, 0, 0], _cu = [0, 0, 0];
+const CANDY_BLOBS = [[-0.55, 0.12, 0.62], [0.5, -0.05, 0.7], [0.05, 0.3, 0.5], [-0.25, -0.28, 0.55], [0.7, 0.32, 0.45], [-0.8, -0.2, 0.5], [0.3, -0.35, 0.5]];
+function drawCandyScreen(t) {
+  const P = Race.player;
+  if (!P || !(P.candyT > 0) || P.finished) return;
+  const E = Cam.eye, Tg = Cam.target;
+  _cf[0] = Tg[0] - E[0]; _cf[1] = Tg[1] - E[1]; _cf[2] = Tg[2] - E[2];
+  const fl = Math.hypot(_cf[0], _cf[1], _cf[2]) || 1;
+  _cf[0] /= fl; _cf[1] /= fl; _cf[2] /= fl;
+  // 右 = 前 × 上、上 = 右 × 前
+  _cr[0] = -_cf[2]; _cr[1] = 0; _cr[2] = _cf[0];
+  const rl = Math.hypot(_cr[0], _cr[2]) || 1; _cr[0] /= rl; _cr[2] /= rl;
+  _cu[0] = _cr[1] * _cf[2] - _cr[2] * _cf[1]; _cu[1] = _cr[2] * _cf[0] - _cr[0] * _cf[2]; _cu[2] = _cr[0] * _cf[1] - _cr[1] * _cf[0];
+  // はじめに ぱっと広がり、おわりに うすくなる
+  const a = Math.min(1, P.candyT / 1.2) * Math.min(1, (CANDY_T - P.candyT) * 6);
+  const D = 1.2;
+  CANDY_BLOBS.forEach(([x, y, s], n) => {
+    const wx = x + Math.sin(t * 1.3 + n) * 0.04, wy = y + Math.cos(t * 1.1 + n * 2) * 0.04;
+    const px = E[0] + _cf[0] * D + _cr[0] * wx + _cu[0] * wy, py = E[1] + _cf[1] * D + _cr[1] * wx + _cu[1] * wy, pz = E[2] + _cf[2] * D + _cr[2] * wx + _cu[2] * wy;
+    Sprites.add(px, py, pz, s, 0, 1, 0.78 + (n % 3) * 0.06, 0.9, 0.78 * a);
+  });
 }
 
 // ===== 80_race.js =====
@@ -6719,7 +7095,48 @@ function drawItemIcon(type, cx, cy, s) {
   hud.translate(cx, cy);
   hud.lineWidth = Math.max(2, s * 0.08);
   hud.strokeStyle = '#22305a';
-  if (type === 'dash') {
+  if (type === 'dash3') {
+    // どんぐり みっつ：小さいどんぐりを 3つ
+    for (const [x, y] of [[-0.2, 0.14], [0.2, 0.14], [0, -0.16]]) { hud.save(); hud.translate(x * s, y * s); drawItemIcon('dash', 0, 0, s * 0.55); hud.restore(); }
+  } else if (type === 'triple') {
+    // みつごだま：しましまの玉 3つ が わになって回る
+    hud.strokeStyle = 'rgba(255,255,255,.7)'; hud.lineWidth = s * 0.04;
+    hud.beginPath(); hud.arc(0, 0, s * 0.27, 0, TAU); hud.stroke();
+    hud.strokeStyle = '#22305a'; hud.lineWidth = Math.max(2, s * 0.06);
+    for (let i = 0; i < 3; i++) {
+      const a = -Math.PI / 2 + i * TAU / 3, x = Math.cos(a) * s * 0.25, y = Math.sin(a) * s * 0.25;
+      hud.fillStyle = '#f2f8ff'; hud.beginPath(); hud.arc(x, y, s * 0.16, 0, TAU); hud.fill(); hud.stroke();
+      hud.fillStyle = '#6fb8ff'; hud.fillRect(x - s * 0.15, y - s * 0.04, s * 0.3, s * 0.08);
+    }
+  } else if (type === 'candy') {
+    // もくもく わたあめ：ピンクの もこもこ
+    hud.fillStyle = '#ffb3d9';
+    hud.beginPath();
+    for (const [x, y, r] of [[-0.18, 0.06, 0.2], [0.18, 0.06, 0.2], [0, -0.12, 0.22], [0, 0.14, 0.2]]) { hud.moveTo(x * s + r * s, y * s); hud.arc(x * s, y * s, r * s, 0, TAU); }
+    hud.fill();
+    hud.fillStyle = '#fff0f8'; hud.beginPath(); hud.arc(-s * 0.08, -s * 0.16, s * 0.09, 0, TAU); hud.fill();
+    hud.fillStyle = '#22305a'; for (const sx of [-1, 1]) { hud.beginPath(); hud.ellipse(sx * s * 0.1, s * 0.04, s * 0.035, s * 0.06, 0, 0, TAU); hud.fill(); }
+  } else if (type === 'rain') {
+    // ざあざあぐも：雨ぐもと 雨つぶ
+    hud.strokeStyle = '#4f8fe0'; hud.lineWidth = s * 0.06; hud.lineCap = 'round';
+    for (const x of [-0.2, 0, 0.2]) { hud.beginPath(); hud.moveTo(x * s, s * 0.14); hud.lineTo(x * s - s * 0.06, s * 0.36); hud.stroke(); }
+    hud.fillStyle = '#7f8fb8'; hud.strokeStyle = '#22305a'; hud.lineWidth = Math.max(2, s * 0.06);
+    hud.beginPath();
+    hud.arc(-s * 0.2, -s * 0.02, s * 0.17, Math.PI * 0.5, Math.PI * 1.5);
+    hud.arc(-s * 0.02, -s * 0.16, s * 0.2, Math.PI, Math.PI * 1.95);
+    hud.arc(s * 0.2, -s * 0.02, s * 0.17, Math.PI * 1.5, Math.PI * 0.5);
+    hud.closePath(); hud.fill(); hud.stroke();
+    hud.strokeStyle = '#22305a'; hud.lineWidth = s * 0.035;
+    for (const sx of [-1, 1]) { hud.beginPath(); hud.arc(sx * s * 0.09, -s * 0.06, s * 0.05, 0.2, Math.PI - 0.2); hud.stroke(); }
+  } else if (type === 'warp') {
+    // そよかぜの はね：白みどりの はね
+    hud.rotate(-0.6);
+    hud.fillStyle = '#e8fff6';
+    hud.beginPath(); hud.moveTo(0, -s * 0.42); hud.quadraticCurveTo(s * 0.26, -s * 0.05, 0, s * 0.36); hud.quadraticCurveTo(-s * 0.26, -s * 0.05, 0, -s * 0.42); hud.fill(); hud.stroke();
+    hud.strokeStyle = '#5fc4a0'; hud.lineWidth = s * 0.04;
+    hud.beginPath(); hud.moveTo(0, -s * 0.36); hud.lineTo(0, s * 0.42); hud.stroke();
+    for (let i = 0; i < 4; i++) { const y = -s * 0.22 + i * s * 0.12; hud.beginPath(); hud.moveTo(0, y + s * 0.06); hud.lineTo(-s * 0.13, y); hud.moveTo(0, y + s * 0.06); hud.lineTo(s * 0.13, y); hud.stroke(); }
+  } else if (type === 'dash') {
     hud.fillStyle = '#c98a3e'; hud.beginPath(); hud.ellipse(0, s * 0.12, s * 0.3, s * 0.36, 0, 0, TAU); hud.fill(); hud.stroke();
     hud.fillStyle = '#7a5230'; hud.beginPath(); hud.ellipse(0, -s * 0.14, s * 0.36, s * 0.2, 0, Math.PI, TAU); hud.closePath(); hud.fill(); hud.stroke();
     hud.fillStyle = '#ffd166'; hud.beginPath(); hud.moveTo(s * 0.42, -s * 0.05); hud.lineTo(s * 0.58, s * 0.1); hud.lineTo(s * 0.42, s * 0.25); hud.fill();
@@ -6824,12 +7241,12 @@ function drawTitle(W, H, fs, small) {
 }
 
 function weightBars(c, x, y, w, fs) {
-  const wt = WEIGHT[c.weight];
-  const rows = [['はやさ', (wt.top - 0.96) / 0.07], ['かそく', (wt.acc - 0.8) / 0.4], ['まがり', (wt.hand - 0.88) / 0.25], ['おもさ', (wt.mass - 0.8) / 1.0]];
+  const wt = kartStats(c);
+  const rows = [['はやさ', (wt.top - 0.965) / 0.065], ['かそく', (wt.acc - 0.8) / 0.4], ['まがり', (wt.hand - 0.85) / 0.3], ['おもさ', (wt.mass - 0.8) / 1.5], ['オフロード', (1.1 - wt.off) / 0.55]];
   rows.forEach(([name, v], i) => {
-    const yy = y + i * (fs * 1.25);
+    const yy = y + i * (fs * 1.2);
     txt(name, x, yy, fs * 0.8, '#fff', 'left');
-    const bx = x + fs * 3.4, bw = w - fs * 3.4;
+    const bx = x + fs * 4.4, bw = w - fs * 4.4;
     rrect(bx, yy - fs * 0.3, bw, fs * 0.6, fs * 0.3); hud.fillStyle = 'rgba(0,0,0,.3)'; hud.fill();
     rrect(bx, yy - fs * 0.3, bw * clamp(0.15 + v * 0.85, 0.1, 1), fs * 0.6, fs * 0.3); hud.fillStyle = '#ffd166'; hud.fill();
   });
@@ -6841,11 +7258,16 @@ function drawChars(W, H, fs, small) {
   const c = CHARS[Game.char];
   // 右の説明
   const pw = Math.min(280, W * 0.32), px = W - S.r - pw - 12, py = S.t + 48;
-  panel(px, py, pw, small ? 140 : 180, 16);
+  const bfs = small ? 11 : 15;
+  panel(px, py, pw, small ? 162 : 212, 16);
   txt(c.name, px + 14, py + 22, fs * 1.2, c.ui, 'left');
   txt(WEIGHT[c.weight].name, px + pw - 14, py + 22, fs * 0.8, '#fff', 'right');
-  txtFit(c.desc, px + 14, py + 48, fs * 0.72, pw - 28, '#fff', 'left');
-  weightBars(c, px + 14, py + (small ? 72 : 82), pw - 28, small ? 13 : 16);
+  txtFit(c.desc, px + 14, py + (small ? 42 : 48), fs * 0.72, pw - 28, '#fff', 'left');
+  // とくいわざ
+  const sy = py + (small ? 60 : 74);
+  txtFit('★ ' + c.spName, px + 14, sy, fs * 0.78, pw - 28, '#ffd166', 'left');
+  txtFit(c.spDesc, px + 14, sy + (small ? 15 : 20), fs * 0.66, pw - 28, '#fff', 'left');
+  weightBars(c, px + 14, sy + (small ? 36 : 50), pw - 28, bfs);
   // 下のカード（4 x 2）
   const cols = 4, cw = Math.min(150, (W - S.l - S.r - 40) / cols - 8), chh = small ? 40 : 54;
   const x0 = W / 2 - (cols * (cw + 8) - 8) / 2, y0 = H - S.b - (chh + 8) * 2 - 12;

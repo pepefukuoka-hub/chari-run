@@ -436,7 +436,48 @@ function drawItemIcon(type, cx, cy, s) {
   hud.translate(cx, cy);
   hud.lineWidth = Math.max(2, s * 0.08);
   hud.strokeStyle = '#22305a';
-  if (type === 'dash') {
+  if (type === 'dash3') {
+    // どんぐり みっつ：小さいどんぐりを 3つ
+    for (const [x, y] of [[-0.2, 0.14], [0.2, 0.14], [0, -0.16]]) { hud.save(); hud.translate(x * s, y * s); drawItemIcon('dash', 0, 0, s * 0.55); hud.restore(); }
+  } else if (type === 'triple') {
+    // みつごだま：しましまの玉 3つ が わになって回る
+    hud.strokeStyle = 'rgba(255,255,255,.7)'; hud.lineWidth = s * 0.04;
+    hud.beginPath(); hud.arc(0, 0, s * 0.27, 0, TAU); hud.stroke();
+    hud.strokeStyle = '#22305a'; hud.lineWidth = Math.max(2, s * 0.06);
+    for (let i = 0; i < 3; i++) {
+      const a = -Math.PI / 2 + i * TAU / 3, x = Math.cos(a) * s * 0.25, y = Math.sin(a) * s * 0.25;
+      hud.fillStyle = '#f2f8ff'; hud.beginPath(); hud.arc(x, y, s * 0.16, 0, TAU); hud.fill(); hud.stroke();
+      hud.fillStyle = '#6fb8ff'; hud.fillRect(x - s * 0.15, y - s * 0.04, s * 0.3, s * 0.08);
+    }
+  } else if (type === 'candy') {
+    // もくもく わたあめ：ピンクの もこもこ
+    hud.fillStyle = '#ffb3d9';
+    hud.beginPath();
+    for (const [x, y, r] of [[-0.18, 0.06, 0.2], [0.18, 0.06, 0.2], [0, -0.12, 0.22], [0, 0.14, 0.2]]) { hud.moveTo(x * s + r * s, y * s); hud.arc(x * s, y * s, r * s, 0, TAU); }
+    hud.fill();
+    hud.fillStyle = '#fff0f8'; hud.beginPath(); hud.arc(-s * 0.08, -s * 0.16, s * 0.09, 0, TAU); hud.fill();
+    hud.fillStyle = '#22305a'; for (const sx of [-1, 1]) { hud.beginPath(); hud.ellipse(sx * s * 0.1, s * 0.04, s * 0.035, s * 0.06, 0, 0, TAU); hud.fill(); }
+  } else if (type === 'rain') {
+    // ざあざあぐも：雨ぐもと 雨つぶ
+    hud.strokeStyle = '#4f8fe0'; hud.lineWidth = s * 0.06; hud.lineCap = 'round';
+    for (const x of [-0.2, 0, 0.2]) { hud.beginPath(); hud.moveTo(x * s, s * 0.14); hud.lineTo(x * s - s * 0.06, s * 0.36); hud.stroke(); }
+    hud.fillStyle = '#7f8fb8'; hud.strokeStyle = '#22305a'; hud.lineWidth = Math.max(2, s * 0.06);
+    hud.beginPath();
+    hud.arc(-s * 0.2, -s * 0.02, s * 0.17, Math.PI * 0.5, Math.PI * 1.5);
+    hud.arc(-s * 0.02, -s * 0.16, s * 0.2, Math.PI, Math.PI * 1.95);
+    hud.arc(s * 0.2, -s * 0.02, s * 0.17, Math.PI * 1.5, Math.PI * 0.5);
+    hud.closePath(); hud.fill(); hud.stroke();
+    hud.strokeStyle = '#22305a'; hud.lineWidth = s * 0.035;
+    for (const sx of [-1, 1]) { hud.beginPath(); hud.arc(sx * s * 0.09, -s * 0.06, s * 0.05, 0.2, Math.PI - 0.2); hud.stroke(); }
+  } else if (type === 'warp') {
+    // そよかぜの はね：白みどりの はね
+    hud.rotate(-0.6);
+    hud.fillStyle = '#e8fff6';
+    hud.beginPath(); hud.moveTo(0, -s * 0.42); hud.quadraticCurveTo(s * 0.26, -s * 0.05, 0, s * 0.36); hud.quadraticCurveTo(-s * 0.26, -s * 0.05, 0, -s * 0.42); hud.fill(); hud.stroke();
+    hud.strokeStyle = '#5fc4a0'; hud.lineWidth = s * 0.04;
+    hud.beginPath(); hud.moveTo(0, -s * 0.36); hud.lineTo(0, s * 0.42); hud.stroke();
+    for (let i = 0; i < 4; i++) { const y = -s * 0.22 + i * s * 0.12; hud.beginPath(); hud.moveTo(0, y + s * 0.06); hud.lineTo(-s * 0.13, y); hud.moveTo(0, y + s * 0.06); hud.lineTo(s * 0.13, y); hud.stroke(); }
+  } else if (type === 'dash') {
     hud.fillStyle = '#c98a3e'; hud.beginPath(); hud.ellipse(0, s * 0.12, s * 0.3, s * 0.36, 0, 0, TAU); hud.fill(); hud.stroke();
     hud.fillStyle = '#7a5230'; hud.beginPath(); hud.ellipse(0, -s * 0.14, s * 0.36, s * 0.2, 0, Math.PI, TAU); hud.closePath(); hud.fill(); hud.stroke();
     hud.fillStyle = '#ffd166'; hud.beginPath(); hud.moveTo(s * 0.42, -s * 0.05); hud.lineTo(s * 0.58, s * 0.1); hud.lineTo(s * 0.42, s * 0.25); hud.fill();
@@ -541,12 +582,12 @@ function drawTitle(W, H, fs, small) {
 }
 
 function weightBars(c, x, y, w, fs) {
-  const wt = WEIGHT[c.weight];
-  const rows = [['はやさ', (wt.top - 0.96) / 0.07], ['かそく', (wt.acc - 0.8) / 0.4], ['まがり', (wt.hand - 0.88) / 0.25], ['おもさ', (wt.mass - 0.8) / 1.0]];
+  const wt = kartStats(c);
+  const rows = [['はやさ', (wt.top - 0.965) / 0.065], ['かそく', (wt.acc - 0.8) / 0.4], ['まがり', (wt.hand - 0.85) / 0.3], ['おもさ', (wt.mass - 0.8) / 1.5], ['オフロード', (1.1 - wt.off) / 0.55]];
   rows.forEach(([name, v], i) => {
-    const yy = y + i * (fs * 1.25);
+    const yy = y + i * (fs * 1.2);
     txt(name, x, yy, fs * 0.8, '#fff', 'left');
-    const bx = x + fs * 3.4, bw = w - fs * 3.4;
+    const bx = x + fs * 4.4, bw = w - fs * 4.4;
     rrect(bx, yy - fs * 0.3, bw, fs * 0.6, fs * 0.3); hud.fillStyle = 'rgba(0,0,0,.3)'; hud.fill();
     rrect(bx, yy - fs * 0.3, bw * clamp(0.15 + v * 0.85, 0.1, 1), fs * 0.6, fs * 0.3); hud.fillStyle = '#ffd166'; hud.fill();
   });
@@ -558,11 +599,16 @@ function drawChars(W, H, fs, small) {
   const c = CHARS[Game.char];
   // 右の説明
   const pw = Math.min(280, W * 0.32), px = W - S.r - pw - 12, py = S.t + 48;
-  panel(px, py, pw, small ? 140 : 180, 16);
+  const bfs = small ? 11 : 15;
+  panel(px, py, pw, small ? 162 : 212, 16);
   txt(c.name, px + 14, py + 22, fs * 1.2, c.ui, 'left');
   txt(WEIGHT[c.weight].name, px + pw - 14, py + 22, fs * 0.8, '#fff', 'right');
-  txtFit(c.desc, px + 14, py + 48, fs * 0.72, pw - 28, '#fff', 'left');
-  weightBars(c, px + 14, py + (small ? 72 : 82), pw - 28, small ? 13 : 16);
+  txtFit(c.desc, px + 14, py + (small ? 42 : 48), fs * 0.72, pw - 28, '#fff', 'left');
+  // とくいわざ
+  const sy = py + (small ? 60 : 74);
+  txtFit('★ ' + c.spName, px + 14, sy, fs * 0.78, pw - 28, '#ffd166', 'left');
+  txtFit(c.spDesc, px + 14, sy + (small ? 15 : 20), fs * 0.66, pw - 28, '#fff', 'left');
+  weightBars(c, px + 14, sy + (small ? 36 : 50), pw - 28, bfs);
   // 下のカード（4 x 2）
   const cols = 4, cw = Math.min(150, (W - S.l - S.r - 40) / cols - 8), chh = small ? 40 : 54;
   const x0 = W / 2 - (cols * (cw + 8) - 8) / 2, y0 = H - S.b - (chh + 8) * 2 - 12;
