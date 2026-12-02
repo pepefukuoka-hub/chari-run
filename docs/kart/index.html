@@ -2149,9 +2149,15 @@ const BgmTrack = {
 //     bk: バンク（傾き）の強さ（1 で カーブに合わせて自動。0 で平ら）
 //     wl / wr: 左 / 右の壁（道のふちから何 m 外か。0 で壁なし）
 //     m:  道のふちから何 m まで地面（島）があるか（0 で地面なし＝橋。落ちると雲海）
+//     ice: 1 で 凍った道（すべる。50_kart.js）。gr: 重力の倍率（1 がふつう。0.4 などで ふわふわ）
+// ほかに（すべて省略可）：
+//   blobs の { flat: 高さ, ice: true }：その円の中の地面を平らにして、凍った湖にする
+//   colliders：コースの定義にのせる当たる物（雪だるまなど）{ X, Y（地図の向き）か at と d, r, h, kind }。道の上の物は CPU がよける
+//   movers：動く当たる物（回る歯車）{ at, d, R, n, spd, tooth }。Track.movers（updateMovers で歯の位置を出す）
+//   spins：回る床 { at, d, R, spd }。上に乗ったカートを回す
 // 進む向きに見て、右が +d（横のずれ）。x-z 平面で前が (sin yaw, cos yaw) のとき、右は (-cos yaw, sin yaw)
-const SURF = { ROAD: 0, KERB: 1, GRASS: 2, SAND: 3, DASH: 4, RAMP: 5 };
-const SURF_NAME = ['road', 'kerb', 'grass', 'sand', 'dash', 'ramp'];
+const SURF = { ROAD: 0, KERB: 1, GRASS: 2, SAND: 3, DASH: 4, RAMP: 5, ICE: 6 };
+const SURF_NAME = ['road', 'kerb', 'grass', 'sand', 'dash', 'ramp', 'ice'];
 const KERB_W = 1.1;            // 縁石のはば
 const COURSES = [];
 function defineCourse(def) { COURSES[def.id] = def; return def; }
@@ -2163,6 +2169,8 @@ const Track = {
   px: null, py: null, pz: null, tx: null, tz: null, slope: null, w: null, wl: null, wr: null, mg: null, curv: null, yaw: null,
   line: null,          // CPU の走る線（横のずれ）
   ramps: [], dashes: [], boxes: [], colliders: [],
+  ice: null, grav: null,  // 凍った道（0/1）、重力の倍率（制御点の ice / gr から）
+  movers: [], spins: [], obst: [], moverT: -1,
   grid: null, gcell: 12, gx0: 0, gz0: 0, gnx: 0, gnz: 0,
   ter: null,           // 地面（島）の高さの格子
   minY: 0,
@@ -2180,7 +2188,7 @@ const Track = {
       return dflt;
     };
     // 各制御点の設定を決める（書いていない項目は 前の点を引きつぐ）
-    const cp = P.map((p, i) => ({ x: p[0], y: p[1], z: p[2], w: opt(i, 'w', 7), bk: opt(i, 'bk', 1), wl: opt(i, 'wl', 0), wr: opt(i, 'wr', 0), m: opt(i, 'm', 26) }));
+    const cp = P.map((p, i) => ({ x: p[0], y: p[1], z: p[2], w: opt(i, 'w', 7), bk: opt(i, 'bk', 1), wl: opt(i, 'wl', 0), wr: opt(i, 'wr', 0), m: opt(i, 'm', 26), ice: opt(i, 'ice', 0), gr: opt(i, 'gr', 1) }));
     // Catmull-Rom で細かくたどり、長さをはかる
     const cr = (a, b, c, d, t) => {
       const t2 = t * t, t3 = t2 * t;
@@ -2196,6 +2204,7 @@ const Track = {
         dense.push({
           x: cr(a.x, b.x, c.x, d.x, t), y: cr(a.y, b.y, c.y, d.y, t), z: cr(a.z, b.z, c.z, d.z, t),
           w: lerp(b.w, c.w, s), bk: lerp(b.bk, c.bk, s), wl: lerp(b.wl, c.wl, s), wr: lerp(b.wr, c.wr, s), m: lerp(b.m, c.m, s),
+          ice: b.ice, gr: lerp(b.gr, c.gr, s),
         });
       }
     }
@@ -2211,6 +2220,7 @@ const Track = {
     const F = (k) => new Float32Array(N);
     const px = this.px = F(), py = this.py = F(), pz = this.pz = F();
     const w = this.w = F(), wl = this.wl = F(), wr = this.wr = F(), mg = this.mg = F(), bk = F();
+    const ice = this.ice = new Uint8Array(N), grav = this.grav = F();
     let j = 0;
     for (let i = 0; i < N; i++) {
       const s = (i / N) * total;
@@ -2219,6 +2229,7 @@ const Track = {
       const t = (s - acc[j]) / (acc[j + 1] - acc[j] || 1);
       px[i] = lerp(a.x, b.x, t); py[i] = lerp(a.y, b.y, t); pz[i] = lerp(a.z, b.z, t);
       w[i] = lerp(a.w, b.w, t); wl[i] = lerp(a.wl, b.wl, t); wr[i] = lerp(a.wr, b.wr, t); mg[i] = lerp(a.m, b.m, t); bk[i] = lerp(a.bk, b.bk, t);
+      ice[i] = a.ice ? 1 : 0; grav[i] = lerp(a.gr, b.gr, t);
     }
     this.step = total / N;
     this.acc = acc;
@@ -2257,8 +2268,67 @@ const Track = {
         this.boxes.push({ x: p[0], y: p[1] + 1.1, z: p[2], i, t: 0, gone: 0, spin: this.boxes.length });
       }
     }
-    this.colliders = (def.colliders || []).slice();
+    this.buildExtras(def);
     this.buildTerrain();
+  },
+  // 当たる物・動く物・回る床（コースの定義から）。道の上の物は CPU の走る線をずらしてよける
+  buildExtras(def) {
+    const posOf = (c) => {
+      if (c.at !== undefined || c.s !== undefined) { const i = this.idxAt(this.sOf(c)); const p = this.pointAt(i, c.d || 0); return [p[0], p[1], p[2], i]; }
+      const x = c.X !== undefined ? -c.X : c.x, z = c.Y !== undefined ? c.Y : c.z;
+      const i = this.nearest(x, z, c.y ?? null, 4);
+      return [x, c.y ?? (i >= 0 ? this.py[i] : 0), z, i];
+    };
+    this.colliders = (def.colliders || []).map((c) => {
+      const [x, y, z, i] = posOf(c);
+      return { x, y, z, r: c.r || 1, h: c.h || 2, kind: c.kind || '', i };
+    });
+    this.obst = this.colliders.filter((c) => c.i >= 0 && Math.abs(this.local(c.x, c.z, c.i, this._l).d) < this.w[c.i] + KERB_W + c.r);
+    this.movers = (def.movers || []).map((m) => {
+      const [x, y, z, i] = posOf(m);
+      const n = m.n || 6;
+      return { x, y, z, i, R: m.R || 6, n, spd: m.spd || 1, tooth: m.tooth || 1.1, ph: m.ph || 0, a: 0, teeth: Array.from({ length: n }, () => ({ x, z })) };
+    });
+    // 歯車の まん中（歯のない所）も当たる
+    for (const m of this.movers) this.colliders.push({ x: m.x, y: m.y - 1, z: m.z, r: m.R - 0.9, h: 4, kind: 'gearBody', i: m.i });
+    this.spins = (def.spins || []).map((m) => { const [x, y, z, i] = posOf(m); return { x, y, z, i, R: m.R || 7, spd: m.spd || 0.6 }; });
+    this.moverT = -1;
+    this.updateMovers(0);
+    // 凍った道では カーブの手前で早めにゆるめる
+    for (let i = 0; i < this.N; i++) if (this.ice[i]) this.vmax[i] *= 0.82;
+    // 道の上の当たる物：CPU の走る線を 物の反対がわへ寄せる
+    // 回る歯車は、歯がとどく いちばん内がわを 当たる物として あつかう
+    const avoid = this.obst.map((c) => ({ i: c.i, d: this.local(c.x, c.z, c.i, this._l).d, r: c.r }));
+    for (const m of this.movers) {
+      const d0 = this.local(m.x, m.z, m.i, this._l).d;
+      avoid.push({ i: m.i, d: d0 - Math.sign(d0) * m.R, r: m.tooth + 0.4 });
+    }
+    if (avoid.length) {
+      const N = this.N, push = new Float32Array(N), wt = new Float32Array(N);
+      for (const c of avoid) {
+        const d0 = c.d;
+        const side = d0 > 0 ? -1 : 1;
+        const want = clamp((d0 + side * (c.r + 2.6)) / this.w[c.i], -0.85, 0.85);
+        for (let k = -26; k <= 14; k++) {
+          const j = this.wrap(c.i + Math.round(k / this.step));
+          const f = k < 0 ? smooth(1 - (-k) / 26) : smooth(1 - k / 14);
+          if (f > wt[j]) { wt[j] = f; push[j] = want; }
+        }
+      }
+      for (let i = 0; i < N; i++) this.line[i] = lerp(this.line[i], push[i], wt[i]);
+    }
+  },
+  // 動く物の位置を、時間 t（秒）から決める（同じ t なら いつも同じ位置）
+  updateMovers(t) {
+    if (t === this.moverT) return;
+    this.moverT = t;
+    for (const m of this.movers) {
+      m.a = m.ph + t * m.spd;
+      for (let k = 0; k < m.n; k++) {
+        const a = m.a + k * TAU / m.n;
+        m.teeth[k].x = m.x + Math.cos(a) * m.R; m.teeth[k].z = m.z + Math.sin(a) * m.R;
+      }
+    }
   },
   // 制御点の番号（小数で間も）→ 長さ s
   sAt(at) {
@@ -2356,7 +2426,7 @@ const Track = {
         const f = Math.min(1, Math.abs(l.u) / this.step);
         const y0 = this.py[i] + d * this.slope[i], y1 = this.py[j] + d * this.slope[j];
         let y = lerp(y0, y1, f);
-        let surf = ad > w ? SURF.KERB : SURF.ROAD;
+        let surf = ad > w ? SURF.KERB : this.ice[i] ? SURF.ICE : SURF.ROAD;
         // ジャンプ台
         for (const r of this.ramps) {
           let k = this.wrap(i - r.i);
@@ -2405,7 +2475,7 @@ const Track = {
     for (const b of def.blobs || []) { x0 = Math.min(x0, b.x - b.r); x1 = Math.max(x1, b.x + b.r); z0 = Math.min(z0, b.z - b.r); z1 = Math.max(z1, b.z + b.r); }
     x0 = Math.floor(x0 / cell) * cell - cell; z0 = Math.floor(z0 / cell) * cell - cell;
     const nx = Math.ceil((x1 - x0) / cell) + 3, nz = Math.ceil((z1 - z0) / cell) + 3;
-    const h = new Float32Array(nx * nz), land = new Uint8Array(nx * nz), sand = new Uint8Array(nx * nz);
+    const h = new Float32Array(nx * nz), land = new Uint8Array(nx * nz), sand = new Uint8Array(nx * nz), iceT = new Uint8Array(nx * nz);
     const rng = makeRng(def.seed || 1);
     const ph = [rng() * 10, rng() * 10, rng() * 10];
     const base = (x, z) => {
@@ -2438,6 +2508,16 @@ const Track = {
         const t = smooth(clamp((lat - w - KERB_W) / 20, 0, 1));
         h[k] = lerp(edgeH, base(x, z), ad > 60 ? 1 : t);
         void ad;
+        // 平らな所（凍った湖など）：まわりから なめらかに その高さへ
+        for (const b of def.blobs || []) {
+          if (b.flat === undefined) continue;
+          const q = Math.hypot(x - b.x, z - b.z) / b.r;
+          if (q < 1.15 && lat > w + KERB_W) {
+            const f = smooth(clamp((1.15 - q) / 0.3, 0, 1)) * clamp((lat - w - KERB_W) / 3, 0, 1);
+            h[k] = lerp(h[k], b.flat, f);
+            if (b.ice && q < 1) iceT[k] = 1;
+          }
+        }
       }
     }
     // 砂：島のふちの近く
@@ -2446,9 +2526,9 @@ const Track = {
       if (!land[k]) continue;
       let edge = false;
       for (let a = -2; a <= 2 && !edge; a++) for (let b = -2; b <= 2; b++) { const q = (gz + a) * nx + gx + b; if (q >= 0 && q < land.length && !land[q]) { edge = true; break; } }
-      sand[k] = edge ? 1 : 0;
+      sand[k] = edge && !iceT[k] ? 1 : 0;
     }
-    this.ter = { x0, z0, cell, nx, nz, h, land, sand };
+    this.ter = { x0, z0, cell, nx, nz, h, land, sand, ice: iceT };
   },
   nearestBrute(x, z) {
     let best = 0, bd = Infinity;
@@ -2472,7 +2552,8 @@ const Track = {
   terSurf(x, z) {
     const T0 = this.ter;
     const gx = Math.round((x - T0.x0) / T0.cell), gz = Math.round((z - T0.z0) / T0.cell);
-    return T0.sand[gz * T0.nx + gx] ? SURF.SAND : SURF.GRASS;
+    const k = gz * T0.nx + gx;
+    return T0.ice[k] ? SURF.ICE : T0.sand[k] ? SURF.SAND : SURF.GRASS;
   },
 
   // ---- CPU の走る線：カーブの内側をなめらかに通る（-1〜1 を道のはばにかける）----
@@ -2496,30 +2577,70 @@ const Track = {
 // ===== 42_course.js =====
 // コースの見た目：Track（40_track.js）の中心線から、道路・縁石・壁・島の地面・がけ・雲海のメッシュを作って描く
 // コースごとの飾りは、定義の decor(g) が足す（45_course*.js）
+// 色は定義の pal で変えられる（書かない色は COURSE_PAL のまま＝そよかぜサーキットの色）
+// 光る物（夜のコースの道のふち・星など）は decorGlow(g) と pal.glowEdge で足す（emit で描く＝影も光の向きも関係なし）
+const COURSE_PAL = {
+  roadA: 0x8d90a6, roadB: 0x979ab0, line: 0xf4f1ea, kerbA: 0xe8534a, kerbB: 0xf6f2ea, cline: 0xffe08a,
+  bridgeSide: 0xc9b08a, bridgeUnder: 0x9c7a5a, pillarLo: 0x8c7a68, pillarHi: 0xc9b08a,
+  wallA: 0xf6f2ea, wallB: 0x4fa8e6, wallTop: 0xffe08a,
+  rampA: 0xffd166, rampB: 0xff8a5a, rampSide: 0xd8604a, dashA: 0xff9a3a, dashB: 0xffd166,
+  grass: 0x86cf62, grassDk: 0x6cb854, grassLt: 0x9edc72, sand: 0xead9a6, ice: 0xcfeeff, iceRoad: 0xbfe2f4,
+  rock: 0xb08a66, rockDk: 0x7d6150, cloudLo: 0xdde8f5, cloudTop: 0xffffff, cloudFar: 0xe8f0fa,
+};
 const Course = {
   id: -1, def: null,
-  road: null, ter: null, decor: null, clouds: null,
-  dyn: [],              // 動く飾り（風車の羽根など）
+  road: null, ter: null, decor: null, clouds: null, glow: null,
+  dyn: [],              // 動く飾り（風車の羽根・歯車・時計の針など）
+  pal: null,
+  tris: 0,              // 動かない物の三角形の数（道・地面・飾り・光る物・雲）
   build(id) {
     const def = COURSES[id];
     this.id = id; this.def = def;
     this.dyn = [];
+    const pal = this.pal = {};
+    for (const k in COURSE_PAL) pal[k] = hex((def.pal && def.pal[k] !== undefined) ? def.pal[k] : COURSE_PAL[k]);
     Track.build(def);
-    if (def.env) applyEnv(def.env);
+    applyEnv(def.env || {});
     if (!R.ok) return;
-    this.road = this.buildRoad().chunkMesh(40);
-    this.ter = this.buildTerrainMesh().chunkMesh(40);
+    const geos = [];
+    const road = this.buildRoad(); geos.push(road);
+    this.road = road.chunkMesh(40);
+    const tg = this.buildTerrainMesh(); geos.push(tg);
+    this.ter = tg.chunkMesh(40);
     const g = new Geo(0.05);
     if (def.decor) def.decor(g, Track);
-    this.decor = g.chunkMesh(48);
-    this.clouds = this.buildClouds();
+    this.decor = g.chunkMesh(48); geos.push(g);
+    this.glow = null;
+    if (def.decorGlow || def.pal && def.pal.glowEdge !== undefined) {
+      const gg = new Geo();
+      if (def.pal && def.pal.glowEdge !== undefined) this.buildGlowEdge(gg, hex(def.pal.glowEdge));
+      if (def.decorGlow) def.decorGlow(gg, Track);
+      this.glow = gg.chunkMesh(48); geos.push(gg);
+    }
+    const cg = this.buildClouds();
+    this.clouds = cg.chunkMesh(80); geos.push(cg);
+    this.tris = geos.reduce((a, q) => a + q.pos.length / 9, 0);
+  },
+  // 光る道のふち（縁石の外がわに細い帯）
+  buildGlowEdge(g, col) {
+    const N = Track.N, UP = [0, 1, 0];
+    for (let i = 0; i < N; i += 2) {
+      const j = Track.wrap(i + 2);
+      for (const sd of [-1, 1]) {
+        const a0 = sd * (Track.w[i] + KERB_W + 0.05), a1 = sd * (Track.w[j] + KERB_W + 0.05);
+        const b0 = sd * (Track.w[i] + KERB_W + 0.45), b1 = sd * (Track.w[j] + KERB_W + 0.45);
+        const P = (k, d) => { const p = Track.pointAt(k, d); p[1] += 0.1; return p; };
+        quad(g, P(i, a0), P(j, a1), P(j, b1), P(i, b0), col, UP);
+      }
+    }
   },
 
   // ---- 道路 ----
   buildRoad() {
     const g = new Geo();
     const N = Track.N, P = (i, d, dy = 0) => { const p = Track.pointAt(i, d); p[1] += dy; return p; };
-    const roadA = hex(0x8d90a6), roadB = hex(0x979ab0), line = hex(0xf4f1ea), kR = hex(0xe8534a), kW = hex(0xf6f2ea), cline = hex(0xffe08a);
+    const pal = this.pal;
+    const roadA = pal.roadA, roadB = pal.roadB, line = pal.line, kR = pal.kerbA, kW = pal.kerbB, cline = pal.cline;
     const UP = [0, 1, 0];
     for (let i = 0; i < N; i++) {
       const j = (i + 1) % N, w0 = Track.w[i], w1 = Track.w[j];
@@ -2529,6 +2650,7 @@ const Course = {
         const a = strips[k], b = strips[k + 1];
         const isLine = (a === -0.94 || a === 0.88);
         let c = (Math.floor(i / 3) + k) % 2 ? roadA : roadB;
+        if (Track.ice[i]) c = mixc(c, pal.iceRoad, 0.75);
         if (isLine) c = line;
         quad(g, P(i, a * w0), P(j, a * w1), P(j, b * w1), P(i, b * w0), c, UP);
       }
@@ -2541,15 +2663,15 @@ const Course = {
         quad(g, P(i, a0), P(j, a1), P(j, b1, 0.08), P(i, b0, 0.08), kc, UP);
         // 橋：道の厚みと、裏
         if (Track.mg[i] < 0.5) {
-          quad(g, P(i, b0, 0.08), P(j, b1, 0.08), P(j, b1, -1.0), P(i, b0, -1.0), hex(0xc9b08a), [-Track.tz[i] * sd, 0, Track.tx[i] * sd]);
+          quad(g, P(i, b0, 0.08), P(j, b1, 0.08), P(j, b1, -1.0), P(i, b0, -1.0), pal.bridgeSide, [-Track.tz[i] * sd, 0, Track.tx[i] * sd]);
         }
       }
       if (Track.mg[i] < 0.5) {
         const e0 = w0 + KERB_W, e1 = w1 + KERB_W;
-        quad(g, P(i, -e0, -1), P(j, -e1, -1), P(j, e1, -1), P(i, e0, -1), hex(0x9c7a5a), [0, -1, 0]);
+        quad(g, P(i, -e0, -1), P(j, -e1, -1), P(j, e1, -1), P(i, e0, -1), pal.bridgeUnder, [0, -1, 0]);
         // 橋げた（ときどき下へのびる柱）
-        if (i % 24 === 0) {
-          for (const sd of [-0.7, 0.7]) { const p = P(i, sd * w0, -1); g.cyl(T(p[0], p[1] - 14, p[2], 0.6, 14, 0.6), (pp) => mixc(hex(0x8c7a68), hex(0xc9b08a), clamp(pp[1], 0, 1)), 8); }
+        if (i % 24 === 0 && !this.def.noPillars) {
+          for (const sd of [-0.7, 0.7]) { const p = P(i, sd * w0, -1); g.cyl(T(p[0], p[1] - 14, p[2], 0.6, 14, 0.6), (pp) => mixc(pal.pillarLo, pal.pillarHi, clamp(pp[1], 0, 1)), 8); }
         }
       }
       // 壁（低いさく。白と青の しま）
@@ -2557,13 +2679,13 @@ const Course = {
         const wd0 = sd < 0 ? Track.wl[i] : Track.wr[i], wd1 = sd < 0 ? Track.wl[j] : Track.wr[j];
         if (wd0 < 0.3 || wd1 < 0.3) continue;
         const d0 = sd * (w0 + wd0), d1 = sd * (w1 + wd1);
-        const col = Math.floor(i / 3) % 2 ? hex(0xf6f2ea) : hex(0x4fa8e6);
+        const col = Math.floor(i / 3) % 2 ? pal.wallA : pal.wallB;
         const hi = 1.1;
         const inN = [Track.tz[i] * sd, 0, -Track.tx[i] * sd];
         quad(g, P(i, d0, -0.3), P(j, d1, -0.3), P(j, d1, hi), P(i, d0, hi), col, inN);
         const o0 = d0 + sd * 0.35, o1 = d1 + sd * 0.35;
         quad(g, P(i, o0, -0.3), P(j, o1, -0.3), P(j, o1, hi), P(i, o0, hi), shade(col, 0.85), [-inN[0], 0, -inN[2]]);
-        quad(g, P(i, d0, hi), P(j, d1, hi), P(j, o1, hi), P(i, o0, hi), hex(0xffe08a), UP);
+        quad(g, P(i, d0, hi), P(j, d1, hi), P(j, o1, hi), P(i, o0, hi), pal.wallTop, UP);
       }
     }
     // ジャンプ台（黄色と赤の しまの坂）
@@ -2572,18 +2694,18 @@ const Course = {
         const i = Track.wrap(r.i + k), j = Track.wrap(i + 1);
         const h0 = r.h * k / r.len, h1 = r.h * (k + 1) / r.len;
         const w = Math.min(Track.w[i] + 0.5, r.d1) , w0 = Math.max(-Track.w[i] - 0.5, r.d0);
-        const c = k % 2 ? hex(0xffd166) : hex(0xff8a5a);
+        const c = k % 2 ? pal.rampA : pal.rampB;
         quad(g, P(i, w0, h0 + 0.03), P(j, w0, h1 + 0.03), P(j, w, h1 + 0.03), P(i, w, h0 + 0.03), c, UP);
-        for (const d of [w0, w]) quad(g, P(i, d, 0), P(j, d, 0), P(j, d, h1 + 0.03), P(i, d, h0 + 0.03), hex(0xd8604a), [-Track.tz[i] * Math.sign(d), 0, Track.tx[i] * Math.sign(d)]);
+        for (const d of [w0, w]) quad(g, P(i, d, 0), P(j, d, 0), P(j, d, h1 + 0.03), P(i, d, h0 + 0.03), pal.rampSide, [-Track.tz[i] * Math.sign(d), 0, Track.tx[i] * Math.sign(d)]);
       }
       const i = Track.wrap(r.i + r.len);
-      quad(g, P(i, -Track.w[i] - 0.5, 0), P(i, Track.w[i] + 0.5, 0), P(i, Track.w[i] + 0.5, r.h + 0.03), P(i, -Track.w[i] - 0.5, r.h + 0.03), hex(0xd8604a), [Track.tx[i], 0, Track.tz[i]]);
+      quad(g, P(i, -Track.w[i] - 0.5, 0), P(i, Track.w[i] + 0.5, 0), P(i, Track.w[i] + 0.5, r.h + 0.03), P(i, -Track.w[i] - 0.5, r.h + 0.03), pal.rampSide, [Track.tx[i], 0, Track.tz[i]]);
     }
     // 加速板（矢印の形）
     for (const r of Track.dashes) {
       for (let k = 0; k < r.len; k++) {
         const i = Track.wrap(r.i + k), j = Track.wrap(i + 1);
-        quad(g, P(i, r.d - r.hw, 0.02), P(j, r.d - r.hw, 0.02), P(j, r.d + r.hw, 0.02), P(i, r.d + r.hw, 0.02), k % 2 ? hex(0xff9a3a) : hex(0xffd166), UP);
+        quad(g, P(i, r.d - r.hw, 0.02), P(j, r.d - r.hw, 0.02), P(j, r.d + r.hw, 0.02), P(i, r.d + r.hw, 0.02), k % 2 ? pal.dashA : pal.dashB, UP);
       }
     }
     return g;
@@ -2593,12 +2715,14 @@ const Course = {
   buildTerrainMesh() {
     const g = new Geo();
     const T0 = Track.ter, nx = T0.nx, nz = T0.nz, H = T0.h, Ld = T0.land, c = T0.cell;
-    const grass = hex(0x86cf62), grassDk = hex(0x6cb854), grassLt = hex(0x9edc72), sand = hex(0xead9a6);
+    const pal = this.pal;
+    const grass = pal.grass, grassDk = pal.grassDk, grassLt = pal.grassLt, sand = pal.sand;
     const vcol = (gx, gz) => {
       const k = gz * nx + gx, x = T0.x0 + gx * c, z = T0.z0 + gz * c;
       const n = Math.sin(x * 0.21 + Math.sin(z * 0.13) * 2) * Math.sin(z * 0.19 + Math.sin(x * 0.11) * 2);
       let col = n > 0 ? mixc(grass, grassLt, n * 0.8) : mixc(grass, grassDk, -n * 0.9);
       if (T0.sand[k]) col = mixc(col, sand, 0.85);
+      if (T0.ice[k]) col = mixc(pal.ice, grassLt, 0.15 + 0.15 * n);
       return col;
     };
     const nrm = (gx, gz) => {
@@ -2623,7 +2747,7 @@ const Course = {
       }
     }
     // がけ：となりのマスが島でない辺から、下へ
-    const rock = hex(0xb08a66), rockDk = hex(0x7d6150);
+    const rock = pal.rock, rockDk = pal.rockDk;
     const cliff = (ax, az, bx, bz, out) => {
       const ka = az * nx + ax, kb = bz * nx + bx;
       const pa = [T0.x0 + ax * c, H[ka], T0.z0 + az * c], pb = [T0.x0 + bx * c, H[kb], T0.z0 + bz * c];
@@ -2655,7 +2779,7 @@ const Course = {
     const crng = makeRng(7);
     const T0 = Track.ter;
     const cx = T0.x0 + T0.nx * T0.cell / 2, cz = T0.z0 + T0.nz * T0.cell / 2;
-    const lo = hex(0xdde8f5), top = COL.cloud, far = hex(0xe8f0fa);
+    const lo = this.pal.cloudLo, top = this.pal.cloudTop, far = this.pal.cloudFar;
     for (let i = 0; i < 150; i++) {
       const a = crng() * TAU, r = 20 + Math.sqrt(crng()) * 260;
       const x = cx + Math.cos(a) * r, z = cz + Math.sin(a) * r;
@@ -2671,7 +2795,7 @@ const Course = {
         cg.sphere(T(x + (k - 1) * s * 0.9, y + crng() * 2, z, s, s * 0.6, s * 0.7), (p) => mixc(far, top, p[1] * 0.5 + 0.5), 10, 6, { flat: true });
       }
     }
-    return cg.chunkMesh(80);
+    return cg;
   },
 
   draw(t) {
@@ -2683,8 +2807,22 @@ const Course = {
       if (d.kind === 'mill') {
         const s = d.s || 1;
         drawMesh(Models.millBlades, Tt(d.x, d.y, d.z, s, s, s, d.yaw, 0, t * (d.s ? 1.4 : 0.8)));
+      } else if (d.kind === 'mover') {
+        // 当たる歯車：物理と同じ時間で回す
+        const m = d.m, a = m.ph + Race.stepN * Race.STEP * m.spd;
+        drawMesh(d.mesh, Tt(m.x, m.y, m.z, 1, 1, 1, -a));
+      } else if (d.kind === 'spinFloor') {
+        const m = d.m, a = Race.stepN * Race.STEP * m.spd;
+        drawMesh(d.mesh, Tt(m.x, m.y, m.z, 1, 1, 1, -a));
+      } else if (d.kind === 'spin') {
+        // 見た目だけ回る物（ax: 'y' | 'z'。yaw で向きを決める）
+        const a = t * d.spd + (d.ph || 0);
+        drawMesh(d.mesh, d.ax === 'z' ? Tt(d.x, d.y, d.z, 1, 1, 1, d.yaw || 0, 0, a) : Tt(d.x, d.y, d.z, 1, 1, 1, a), WHITE, d.emit || 0);
+      } else if (d.kind === 'bob') {
+        drawMesh(d.mesh, Tt(d.x, d.y + Math.sin(t * d.spd + d.ph) * d.amp, d.z, 1, 1, 1, t * 0.2 + d.ph), WHITE, d.emit || 0);
       }
     }
+    if (this.glow && R.pass !== 'shadow') drawMesh(this.glow, I, WHITE, 0.9);
     if (R.pass !== 'shadow') drawMesh(this.clouds, I);
   },
 };
@@ -2701,15 +2839,95 @@ function quadC(g, a, b, c, d, ca, cb, cc, cd, want) {
   }
 }
 
-// 空の色・光（コースごと）
+// 空の色・光（コースごと）。書いていない項目は はじめの値にもどす（コースを変えても前の色が残らない）
+let ENV0 = null;
 function applyEnv(e) {
-  if (e.top) R.sky.top = e.top;
-  if (e.bottom) R.sky.bottom = e.bottom;
-  if (e.sun) R.sky.sun = e.sun;
-  if (e.fogCol) R.fogCol = e.fogCol;
-  if (e.fog) R.fog = e.fog;
-  if (e.light) R.light = v3.norm(e.light);
+  if (!ENV0) ENV0 = { top: R.sky.top, bottom: R.sky.bottom, sun: R.sky.sun, fogCol: R.fogCol, fog: R.fog, light: R.light, lightCol: R.lightCol, ambLo: R.ambLo, ambHi: R.ambHi };
+  R.sky.top = e.top || ENV0.top;
+  R.sky.bottom = e.bottom || ENV0.bottom;
+  R.sky.sun = e.sun || ENV0.sun;
+  R.fogCol = e.fogCol || ENV0.fogCol;
+  R.fog = e.fog || ENV0.fog;
+  R.light = e.light ? v3.norm(e.light) : ENV0.light;
+  R.lightCol = e.lightCol || ENV0.lightCol;
+  R.ambLo = e.ambLo || ENV0.ambLo;
+  R.ambHi = e.ambHi || ENV0.ambHi;
 }
+
+// ===== 44_courselib.js =====
+// コース2〜4 で使う小道具：地図の向きの座標、飾りづくり（スタートの門・歯車の形・星空 など）
+// 制御点・飾りの位置は「地図の向き」（X 右、Y 上＝北）で書き、ワールドでは x = -X, z = Y になる（45_course1.js と同じ）
+const mapPt = (X, y, Y, o) => [-X, y, Y, o];
+// blobs / colliders の地図の向きの座標を、ワールドに直す
+function mapDefs(def) {
+  for (const b of def.blobs || []) if (b.X !== undefined) { b.x = -b.X; b.z = b.Y; }
+  return def;
+}
+
+const CourseKit = {
+  // 地面の高さ（島の外は y0）
+  H(x, z, y0 = 0) { const h = Track.terH(x, z); return h === null ? y0 : h; },
+  // 道から m より遠いか
+  far(x, z, m) {
+    const i = Track.nearest(x, z, null, 3);
+    if (i < 0) return true;
+    return Math.hypot(x - Track.px[i], z - Track.pz[i]) > Track.w[i] + m;
+  },
+  // 地面のまわり 3 m も地面か（がけのふちに物を置かない）
+  solid(x, z) {
+    for (const [a, b] of [[0, 0], [3, 0], [-3, 0], [0, 3], [0, -3]]) if (Track.terH(x + a, z + b) === null) return false;
+    return true;
+  },
+  // 島の上のでたらめな点を n 回えらんで fn(x, z) を呼ぶ（道から m 以上はなれた所だけ）
+  scatter(rng, n, m, fn) {
+    const T1 = Track.ter;
+    for (let k = 0; k < n; k++) {
+      const x = T1.x0 + rng() * T1.nx * T1.cell, z = T1.z0 + rng() * T1.nz * T1.cell;
+      if (!this.solid(x, z) || !this.far(x, z, m)) continue;
+      fn(x, z);
+    }
+  },
+  // スタートの門とチェックの帯（色はコースごと）
+  startGate(g, colA, colB, post) {
+    const i = 0, w = Track.w[0] + 2.2;
+    const a = Track.pointAt(i, -w), b = Track.pointAt(i, w);
+    for (const p of [a, b]) g.cyl(T(p[0], p[1] - 0.2, p[2], 0.5, 7, 0.5), post, 10);
+    const yw = Track.yaw[0];
+    const c = [(a[0] + b[0]) / 2, a[1] + 6.8, (a[2] + b[2]) / 2];
+    g.box(T(c[0], c[1], c[2], w * 2 + 1, 1.4, 0.6, yw), (p, n) => (n[1] > 0.5 || n[1] < -0.5 ? colA : (Math.floor((p[0] + 0.5) * 16) + Math.floor((p[1] + 0.5) * 2)) % 2 ? COL.white : colB));
+    const hw = Track.w[0];
+    for (let k = 0; k < 16; k++) for (let r = 0; r < 2; r++) {
+      const d = -hw + (k + 0.5) * (hw * 2 / 16);
+      const p = Track.pointAt(i + r - 1, d);
+      g.box(T(p[0], p[1] + 0.035, p[2], hw * 2 / 16, 0.02, 1, yw), (k + r) % 2 ? COL.white : colB);
+    }
+    Track.colliders.push({ x: a[0], z: a[2], y: a[1], r: 0.6, h: 7 }, { x: b[0], z: b[2], y: b[1], r: 0.6, h: 7 });
+  },
+  // 歯車の形（XZ 平面、中心が原点、厚み th）。歯の数 n、半径 R
+  gear(g, R, n, th, col, colDk, toothR = 0.9) {
+    g.cyl(T(0, 0, 0, R, th, R), (p, nn) => (nn[1] > 0.5 ? col : colDk), Math.max(12, n * 2));
+    g.cyl(T(0, th, 0, R * 0.35, 0.15, R * 0.35), colDk, 12);
+    for (let k = 0; k < n; k++) {
+      const a = k * TAU / n;
+      g.box(T(Math.cos(a) * (R + toothR * 0.4), th / 2, Math.sin(a) * (R + toothR * 0.4), toothR * 2, th, toothR * 1.5, -a), { top: col, side: colDk });
+    }
+    // 穴（見た目だけ）
+    for (let k = 0; k < 5; k++) {
+      const a = k * TAU / 5 + 0.3;
+      g.cyl(T(Math.cos(a) * R * 0.62, th + 0.01, Math.sin(a) * R * 0.62, R * 0.16, 0.02, R * 0.16), colDk, 8);
+    }
+  },
+  // 星空（光る小さな点。遠くの大きな球の上にまく）
+  stars(g, rng, n, cx, cz, rad, col) {
+    for (let k = 0; k < n; k++) {
+      const a = rng() * TAU, e = 0.08 + rng() * 1.2;
+      const x = cx + Math.cos(a) * Math.cos(e) * rad, z = cz + Math.sin(a) * Math.cos(e) * rad, y = Math.sin(e) * rad * 0.8 - 20;
+      const s = 0.8 + rng() * 1.6;
+      const c = mixc(col, COL.white, rng());
+      g.sphere(T(x, y, z, s, s, s), c, 4, 2, { flat: true });
+    }
+  },
+};
 
 // ===== 45_course1.js =====
 // コース1「そよかぜサーキット」：草原の空島。風車の丘・塔・雲海の上の橋・Uの字カーブ（草地を抜けるとショートカット）
@@ -2882,6 +3100,500 @@ COURSES[0].decor = function (g, T0) {
   void T0;
 };
 
+// ===== 45_course2.js =====
+// コース2「こおりの ゆうやけライン」：夕やけの雪原の空島
+// 北の高台（スタート）→ 東の長い下り坂のつづら折り（ヘアピン2つ）→ 南の凍った湖（すべる）→ 西の長い上り坂 → 高台へ
+// 道の上に雪だるま（よける）。ヘアピン2つめの内がわの雪原は、加速どんぐりで抜けるとショートカット
+{
+  const M = mapPt;
+  defineCourse(mapDefs({
+    id: 1,
+    name: 'こおりの ゆうやけライン',
+    short: 'ゆうやけの雪原。凍った湖はつるつる！',
+    laps: 3,
+    seed: 23,
+    terCell: 3,
+    baseY: 3,
+    pts: [
+      M(-10, 20, 100, { w: 8, bk: 1, wl: 0, wr: 0, m: 30 }),  // 0 スタート（高台を東へ）
+      M(40, 20, 104),
+      M(90, 19.5, 102, { w: 7.5 }),                          // 雪だるまの並ぶ直線
+      M(135, 18, 88),
+      M(160, 16, 60, { w: 7 }),                              // 下り坂のはじまり
+      M(166, 14, 25),
+      M(158, 12, -6, { w: 7.5 }),                            // ヘアピン1（右）
+      M(137, 11, -20),
+      M(117, 10, -6),
+      M(112, 9, 25, { w: 7 }),
+      M(102, 8, 52, { w: 7.5 }),                             // ヘアピン2（左）
+      M(80, 7, 60),
+      M(62, 6, 42),
+      M(58, 4.5, 5, { w: 7.5 }),                             // 下りの直線（ジャンプ台）
+      M(62, 2.2, -32),
+      M(55, 0.4, -64, { ice: 1, w: 8.5, m: 34 }),            // 凍った湖（すべる）
+      M(32, 0, -86),
+      M(0, 0, -92),
+      M(-30, 0.3, -80, { ice: 0, w: 8 }),
+      M(-60, 3, -60, { w: 7.5 }),                            // 西の上り坂
+      M(-76, 7, -25, { m: 4, wl: 0, wr: 1.2 }),              // がけの上（右は雲海。さくあり）
+      M(-76, 11, 15),
+      M(-68, 15, 50, { m: 26, wr: 0 }),
+      M(-50, 18, 82, { w: 8 }),
+      M(-30, 19.6, 97),
+    ],
+    blobs: [
+      { X: 40, Y: 70, r: 70, h: 14 },        // 北の高台
+      { X: 135, Y: 60, r: 50, h: 9 },
+      { X: 140, Y: 20, r: 40, h: 6 },        // ヘアピン1 のあたり
+      { X: 86, Y: 22, r: 34, h: 4 },         // ヘアピン2 の内がわ（ショートカットの雪原）
+      { X: 22, Y: -72, r: 46, flat: -0.15, ice: true }, // 凍った湖
+      { X: -40, Y: 20, r: 40, h: 8 },
+      { X: 10, Y: 20, r: 40, h: 6 },
+      { X: -20, Y: -40, r: 30, h: 1 },
+      { X: -50, Y: -8, r: 24, h: 5 },
+      { X: 22, Y: -8, r: 26, h: 3 },
+    ],
+    ramps: [{ at: 13.35, len: 7, h: 1.3, kick: 5.5 }],
+    dashes: [{ at: 4.3, len: 5, d: 0, hw: 2 }, { at: 9.3, len: 5, d: 0, hw: 2 }, { at: 19.4, len: 5, d: 2.5, hw: 1.8 }, { at: 21.2, len: 5, d: -2.5, hw: 1.8 }],
+    boxes: [
+      { at: 1.4, d: [-5, -2.5, 0, 2.5, 5] },
+      { at: 7.8, d: [-4.5, -1.5, 1.5, 4.5] },
+      { at: 14.4, d: [-5, -2.5, 0, 2.5, 5] },
+      { at: 20.5, d: [-4.5, -1.5, 1.5, 4.5] },
+    ],
+    // 雪だるま（道の上。左右にずらして置き、すりぬけて走る）
+    colliders: [
+      { at: 2.25, d: -3.2, r: 1.1, h: 2.6, kind: 'snowman' },
+      { at: 2.6, d: 3.0, r: 1.1, h: 2.6, kind: 'snowman' },
+      { at: 2.95, d: -2.4, r: 1.1, h: 2.6, kind: 'snowman' },
+      { at: 16.5, d: 3.5, r: 1.1, h: 2.6, kind: 'snowman' },
+      { at: 17.3, d: -3.8, r: 1.1, h: 2.6, kind: 'snowman' },
+      { at: 22.3, d: 2.8, r: 1.1, h: 2.6, kind: 'snowman' },
+    ],
+    pal: {
+      roadA: 0x9a92ae, roadB: 0xa59dba, kerbA: 0x4f8fd0, kerbB: 0xf6f6ff, cline: 0xfff2c8,
+      grass: 0xf4f2fb, grassDk: 0xdcdcee, grassLt: 0xffffff, sand: 0xd9e6f2, ice: 0xbfe6fb, iceRoad: 0xc7e8fa,
+      rock: 0x9a8aa6, rockDk: 0x5e5070, bridgeSide: 0xb7a5c8, bridgeUnder: 0x7a6890, pillarLo: 0x6a5c80, pillarHi: 0xb7a5c8,
+      wallA: 0xf6f6ff, wallB: 0xe8708a, wallTop: 0xffd6a0,
+      cloudLo: 0xf2c6c8, cloudTop: 0xffe6d6, cloudFar: 0xffd2b8,
+    },
+    // 夕やけ：低い太陽（西）、だいだい色の光、むらさきの空
+    env: {
+      top: [0.36, 0.33, 0.62], bottom: [0.98, 0.72, 0.62], sun: [1.0, 0.55, 0.3], fogCol: [0.98, 0.72, 0.6], fog: [80, 320],
+      light: [0.75, 0.32, 0.2], lightCol: [1.0, 0.74, 0.52], ambLo: [0.55, 0.42, 0.5], ambHi: [0.55, 0.6, 0.95],
+    },
+  }));
+
+  // ---- 飾り（動かない物は 1 つの Geo にまとめる）----
+  COURSES[1].decor = function (g) {
+    const K = CourseKit, rng = makeRng(201);
+    const snow = hex(0xfbfaff), snowSh = hex(0xd8dcf0), pine = hex(0x2f6a5a), pineDk = hex(0x1f4a44), bark = hex(0x7a5240);
+    // もみの木（雪をかぶった三段）
+    const fir = (x, z, s) => {
+      const y = K.H(x, z) - 0.2;
+      g.cyl(T(x, y, z, 0.3 * s, 1.2 * s, 0.3 * s), bark, 6);
+      for (let k = 0; k < 3; k++) {
+        const r = (1.9 - k * 0.5) * s, yy = y + (1 + k * 1.15) * s;
+        g.cyl(T(x, yy, z, r, 1.7 * s, r), (p, n) => (p[1] > 0.55 ? snow : mixc(pineDk, pine, clamp(p[1] * 2, 0, 1))), 7, { top: 0, flat: true });
+      }
+      Track.colliders.push({ x, z, y, r: 0.5 * s, h: 5 * s });
+    };
+    // 雪のかたまり（小さな丘）
+    const drift = (x, z, s) => g.sphere(T(x, K.H(x, z) - 0.3 * s, z, 1.6 * s, 0.7 * s, 1.3 * s, rng() * 3), (p) => mixc(snowSh, snow, p[1] * 0.5 + 0.5), 8, 5, { flat: true });
+    K.scatter(rng, 1100, 6, (x, z) => {
+      if (Track.terSurf(x, z) === SURF.ICE) return;
+      const r = rng();
+      if (r < 0.2 && K.far(x, z, 9)) fir(x, z, 0.9 + rng() * 0.7);
+      else if (r < 0.32) drift(x, z, 0.6 + rng() * 0.8);
+    });
+    // 雪だるま（道の上の当たる物）
+    for (const c of Track.colliders) {
+      if (c.kind !== 'snowman') continue;
+      const { x, z } = c, y = c.y - 0.1, yaw = rng() * TAU;
+      g.sphere(T(x, y + 0.9, z, 1.15, 1.0, 1.15), (p) => mixc(snowSh, snow, p[1] * 0.5 + 0.5), 12, 8);
+      g.sphere(T(x, y + 2.15, z, 0.78, 0.74, 0.78), (p) => mixc(snowSh, snow, p[1] * 0.5 + 0.5), 12, 8);
+      g.cyl(T(x, y + 2.7, z, 0.55, 0.12, 0.55), hex(0x3a3048), 10);
+      g.cyl(T(x, y + 2.75, z, 0.38, 0.6, 0.38), hex(0x3a3048), 10);
+      g.cyl(T(x, y + 2.82, z, 0.39, 0.12, 0.39), hex(0xe8534a), 10);
+      const fx = Math.sin(yaw), fz = Math.cos(yaw);
+      g.cyl(T(x + fx * 0.7, y + 2.15, z + fz * 0.7, 0.1, 0.45, 0.1, yaw, Math.PI / 2), hex(0xff8a3a), 6, { top: 0 });
+      for (const sd of [-1, 1]) g.sphere(T(x + fx * 0.62 - fz * sd * 0.25, y + 2.35, z + fz * 0.62 + fx * sd * 0.25, 0.09, 0.09, 0.09), hex(0x2a2a38), 5, 3);
+      g.cyl(T(x, y + 1.62, z, 0.82, 0.25, 0.82), hex(0x4f8fd0), 10);
+      // 枝のうで
+      for (const sd of [-1, 1]) g.cyl(T(x - fz * sd * 0.9, y + 1.5, z + fx * sd * 0.9, 0.06, 1.0, 0.06, yaw, 0, sd * 1.0), bark, 4);
+    }
+    // ヘアピンの手前の 矢印の看板（外がわ）
+    const sign = (at, sd, dir) => {
+      const i = Track.idxAt(Track.sAt(at));
+      const p = Track.pointAt(i, sd * (Track.w[i] + KERB_W + 1.4));
+      const yw = Track.yaw[i] + Math.PI;
+      for (const o of [-1.2, 1.2]) g.cyl(T(p[0] + Math.cos(yw) * o, p[1] - 0.2, p[2] - Math.sin(yw) * o, 0.08, 1.4, 0.08), bark, 5);
+      g.box(T(p[0], p[1] + 1.5, p[2], 3, 1, 0.12, yw), hex(0xfff2c8));
+      // 赤い「く」の字を 3 つ（曲がる向き）。板の両面に見えるよう 少し厚く
+      const rx = Math.cos(yw), rz = -Math.sin(yw);
+      for (let k = -1; k <= 1; k++) for (const v of [-1, 1]) {
+        const o = k * 0.9 + dir * 0.1;
+        g.box(T(p[0] + rx * o, p[1] + 1.5 + v * 0.2, p[2] + rz * o, 0.18, 0.5, 0.2, yw, 0, v * dir * 0.6), hex(0xe8534a));
+      }
+    };
+    sign(5.6, 1, -1); sign(6.2, 1, -1); sign(9.7, -1, 1); sign(10.3, -1, 1);
+    // 遠くの雪山（夕日にそまる）
+    for (let k = 0; k < 9; k++) {
+      const a = k / 9 * TAU + rng() * 0.3, r = 300 + rng() * 60;
+      const x = Math.cos(a) * r - 20, z = Math.sin(a) * r, h = 60 + rng() * 70, rr = 60 + rng() * 40;
+      g.cyl(T(x, -40, z, rr, h + 40, rr * 0.9), (p) => (p[1] > 0.7 ? hex(0xffe8e0) : mixc(hex(0x6a5a90), hex(0xc8a0c0), p[1])), 9, { top: 0, flat: true });
+    }
+    // 山小屋（高台。えんとつ）
+    {
+      const X = 60, Y = 75, x = -X, z = Y, y = K.H(x, z) - 0.3;
+      g.box(T(x, y + 1.6, z, 7, 3.2, 5, 0.3), hex(0x9a6a48));
+      g.box(T(x, y + 4.0, z, 8, 0.4, 6, 0.3, 0, 0), snow);
+      g.cyl(T(x, y + 3.2, z, 4.6, 2.4, 3.6, 0.3 + Math.PI / 4), (p, n) => (n[1] > 0.3 ? snow : hex(0x7a4a3a)), 4, { top: 0, flat: true });
+      g.box(T(x + 1.8, y + 5, z + 1.2, 0.8, 2.4, 0.8, 0.3), hex(0x8a8090));
+      g.box(T(x - 3.5, y + 1.2, z + 1.4, 0.1, 1.2, 1.2, 0.3), hex(0xffd27a));
+      Track.colliders.push({ x, z, y, r: 4.5, h: 6 });
+    }
+    // 湖のまん中の 氷のかけら
+    for (let k = 0; k < 14; k++) {
+      const a = rng() * TAU, r = rng() * 26, x = -(22 + Math.cos(a) * r), z = -72 + Math.sin(a) * r;
+      if (!K.far(x, z, 4)) continue;
+      const s = 0.6 + rng() * 1.2;
+      g.cyl(T(x, -0.3, z, s, s * (1.5 + rng() * 2), s, rng() * 3), (p) => mixc(hex(0x9fd8f5), hex(0xeaf8ff), p[1]), 5, { top: 0.2, flat: true });
+    }
+    // ランタンの柱（光る所は decorGlow）
+    for (let i = 0; i < Track.N; i += 26) {
+      if (Track.mg[i] < 4 || Track.wr[i] > 0.3) continue;
+      const sd = (i / 26) % 2 ? 1 : -1;
+      const p = Track.pointAt(i, sd * (Track.w[i] + KERB_W + 2));
+      const y = K.H(p[0], p[2], p[1]);
+      g.cyl(T(p[0], y - 0.1, p[2], 0.07, 1.4, 0.07), hex(0x3a3048), 5);
+      g.cyl(T(p[0], y + 1.85, p[2], 0.36, 0.25, 0.36), hex(0x3a3048), 6, { top: 0 });
+    }
+    K.startGate(g, hex(0x4f8fd0), hex(0x3a3048), hex(0xf6f6ff));
+  };
+  // 光る物：道ばたの ランタン
+  COURSES[1].decorGlow = function (g) {
+    for (let i = 0; i < Track.N; i += 26) {
+      if (Track.mg[i] < 4 || Track.wr[i] > 0.3) continue;
+      const sd = (i / 26) % 2 ? 1 : -1;
+      const p = Track.pointAt(i, sd * (Track.w[i] + KERB_W + 2));
+      const y = CourseKit.H(p[0], p[2], p[1]);
+      g.box(T(p[0], y + 1.6, p[2], 0.42, 0.55, 0.42, Track.yaw[i]), hex(0xffc070));
+    }
+  };
+}
+
+// ===== 45_course3.js =====
+// コース3「ほしぞら ムーンロード」：夜空にうかぶ光る道
+// スタートの島 → 雲海の上の橋 → 左回りのループ（のぼりながら一回り）→ さっき通った橋の上を立体交差 →
+// 西の「ふわふわ区間」（重力が弱く、ジャンプ台で長く飛ぶ）→ 壁のない橋（落ちると雲海）→ 月の岩の島（ショートカット）
+{
+  const M = mapPt;
+  defineCourse(mapDefs({
+    id: 2,
+    name: 'ほしぞら ムーンロード',
+    short: '光る道の夜空。ふわふわ区間で大ジャンプ！',
+    laps: 3,
+    seed: 37,
+    terCell: 3,
+    baseY: -0.6,
+    pts: [
+      M(-60, 0, 0, { w: 8, bk: 1, wl: 0, wr: 0, m: 26 }),   // 0 スタート（東へ）
+      M(-20, 0, 0, { m: 14 }),
+      M(20, 0.2, 0, { m: 0, w: 7.5, wl: 1.2, wr: 1.2 }),     // 立体交差の下
+      M(60, 1, 2),
+      M(92, 3, 20, { wl: 0 }),                               // ループ（左回り。外がわに さく）
+      M(102, 5, 48),
+      M(88, 7.5, 74),
+      M(60, 9.5, 84),
+      M(34, 11.5, 70),
+      M(22, 13, 40, { wl: 1.2 }),
+      M(20, 14.5, 0),                                        // 立体交差の上
+      M(23, 13.5, -38, { wl: 0, wr: 0, w: 7.5 }),            // 壁のない橋
+      M(8, 11.5, -72),
+      M(-28, 9.5, -88, { gr: 0.45, w: 8 }),                  // ふわふわ区間（重力が弱い）
+      M(-75, 7.5, -94),
+      M(-122, 5.5, -92, { gr: 1, w: 7.5, m: 3 }),
+      M(-180, 4, -90, { m: 9 }),                             // 月の岩の島（外は雲海）
+      M(-200, 2.6, -46, { m: 20 }),
+      M(-174, 1, -4),
+      M(-112, 0.2, 2, { w: 8, m: 26 }),
+    ],
+    blobs: [
+      { X: -70, Y: 10, r: 50, h: 0.5 },     // スタートの島
+      { X: -158, Y: -56, r: 40, h: 0.8 },   // 月の岩の島（カーブの内がわを抜けるとショートカット）
+    ],
+    ramps: [{ at: 13.25, len: 7, h: 1.2, kick: 4.6 }, { at: 14.25, len: 7, h: 1.2, kick: 4.6 }],
+    dashes: [{ at: 1.2, len: 5, d: 0, hw: 2 }, { at: 3.4, len: 5, d: 2.4, hw: 1.8 }, { at: 10.4, len: 5, d: 0, hw: 2 }, { at: 18.6, len: 5, d: -2.5, hw: 1.8 }],
+    boxes: [
+      { at: 2.3, d: [-4.5, -1.5, 1.5, 4.5] },
+      { at: 7.5, d: [-4.5, -1.5, 1.5, 4.5] },
+      { at: 12.4, d: [-4.5, -1.5, 1.5, 4.5] },
+      { at: 17.2, d: [-5, -2.5, 0, 2.5, 5] },
+    ],
+    noPillars: true,
+    pal: {
+      roadA: 0x2c2f5a, roadB: 0x33366a, line: 0x9fe8ff, kerbA: 0x6a5acd, kerbB: 0xd8e6ff, cline: 0xffe9a0,
+      bridgeSide: 0x3a3c70, bridgeUnder: 0x1e2048,
+      wallA: 0xcfe0ff, wallB: 0x7a6cff, wallTop: 0xfff2a8,
+      rampA: 0xffe08a, rampB: 0x8a7cff, rampSide: 0x5a4cc0, dashA: 0x5ef0ff, dashB: 0xfff6b0,
+      grass: 0x8c8aa8, grassDk: 0x6e6c8c, grassLt: 0xa8a6c2, sand: 0xb4b0cc,
+      rock: 0x5c5a7a, rockDk: 0x34325a, cloudLo: 0x3a3c78, cloudTop: 0x6a6cae, cloudFar: 0x4a4c8a,
+      glowEdge: 0x7fe6ff,
+    },
+    // 夜：月あかり（青白く、弱め）。空は こん色、下の雲海は むらさき
+    env: {
+      top: [0.03, 0.04, 0.14], bottom: [0.2, 0.18, 0.42], sun: [0.55, 0.6, 0.9], fogCol: [0.12, 0.12, 0.3], fog: [70, 330],
+      light: [-0.35, 0.8, -0.45], lightCol: [0.55, 0.62, 0.95], ambLo: [0.32, 0.26, 0.5], ambHi: [0.35, 0.42, 0.85],
+    },
+  }));
+
+  // ---- 飾り ----
+  COURSES[2].decor = function (g) {
+    const K = CourseKit, rng = makeRng(301);
+    const rock = hex(0x6a688c), rockDk = hex(0x45436a);
+    // 月の岩（島の上）
+    K.scatter(rng, 500, 6, (x, z) => {
+      if (rng() < 0.25) {
+        const s = 0.6 + rng() * 1.4, y = K.H(x, z);
+        g.sphere(T(x, y - 0.3 * s, z, 1.3 * s, 0.8 * s, 1.1 * s, rng() * 3), (p) => mixc(rockDk, rock, p[1] * 0.5 + 0.5), 7, 4, { flat: true });
+        if (s > 1.2 && K.far(x, z, 9)) Track.colliders.push({ x, z, y, r: 1.1 * s, h: 1.5 * s });
+      }
+    });
+    // ループの下の 支え（細い柱が雲海へ）
+    for (let i = 0; i < Track.N; i += 30) {
+      if (Track.mg[i] > 0.5 || Track.py[i] < 2) continue;
+      const p = Track.pointAt(i, 0);
+      // 真下に別の道がある所には立てない
+      let clear = true;
+      for (let j = 0; j < Track.N; j += 3) if (Track.py[j] < p[1] - 4 && Math.hypot(Track.px[j] - p[0], Track.pz[j] - p[2]) < Track.w[j] + 4) { clear = false; break; }
+      if (!clear) continue;
+      g.cyl(T(p[0], p[1] - 34, p[2], 0.7, 33, 0.7), (q) => mixc(hex(0x1e2048), hex(0x4a4c8a), clamp(q[1], 0, 1)), 8);
+    }
+    // 浮かぶ岩（動く飾り。遠くの空に）
+    for (let k = 0; k < 10; k++) {
+      const gg = new Geo(0.05);
+      const s = 3 + rng() * 5;
+      gg.sphere(T(0, 0, 0, s, s * 0.6, s), (p) => mixc(rockDk, rock, p[1] * 0.5 + 0.5), 8, 5, { flat: true });
+      gg.cyl(T(0, -s * 1.5, 0, s * 0.8, s * 1.1, s * 0.8), rockDk, 7, { bottom: 0.05, flat: true });
+      const a = rng() * TAU, r = 150 + rng() * 80;
+      Course.dyn.push({ kind: 'bob', mesh: gg.mesh(), x: 30 + Math.cos(a) * r, y: -5 + rng() * 30, z: -30 + Math.sin(a) * r, spd: 0.4 + rng() * 0.4, ph: rng() * TAU, amp: 1.5 });
+    }
+    K.startGate(g, hex(0x7a6cff), hex(0x22243e), hex(0xcfe0ff));
+  };
+  // 光る物：星・月・水晶・ふわふわ区間の光の輪
+  COURSES[2].decorGlow = function (g) {
+    const K = CourseKit, rng = makeRng(302);
+    K.stars(g, rng, 420, 0, -20, 290, hex(0xbcd4ff));
+    // 月（大きく、北東の空）
+    g.sphere(T(-170, 120, 220, 34, 34, 34), (p) => mixc(hex(0xfff2c0), hex(0xfffbe8), p[1] * 0.5 + 0.5), 20, 12);
+    // 水晶（島の上）
+    K.scatter(rng, 260, 7, (x, z) => {
+      if (rng() > 0.3) return;
+      const y = K.H(x, z), c = [hex(0x7fe6ff), hex(0xb98cff), hex(0xff9ce0)][Math.floor(rng() * 3)];
+      for (let k = 0; k < 3; k++) {
+        const s = 0.35 + rng() * 0.45, h = 1.2 + rng() * 2.4;
+        g.cyl(T(x + (rng() - 0.5) * 1.4, y - 0.2, z + (rng() - 0.5) * 1.4, s, h, s, rng() * 3, (rng() - 0.5) * 0.5), (p) => mixc(c, COL.white, p[1] * 0.6), 6, { top: 0, flat: true });
+      }
+    });
+    // ふわふわ区間：道をくぐる光の輪
+    for (let i = 0; i < Track.N; i += 22) {
+      if (Track.grav[i] > 0.7) continue;
+      const p = Track.pointAt(i, 0);
+      g.torus(T(p[0], p[1], p[2], 1, 1, 1, Track.yaw[i], Math.PI / 2), hex(0xffe9a0), Track.w[i] + 2.4, 0.22, 28, 5);
+    }
+  };
+}
+
+// ===== 45_course4.js =====
+// コース4「ねじまき タワーサーキット」：ボスの時計塔のまわりを、らせんで登って下る（いちばん難しい）
+// スタート → 塔のまわりの内がわのらせん（左回りに 1 周半のぼる）→ 頂上の「回る歯車の床」→
+// 外がわのらせん（左回りに 1 周とすこし下る。外のふちで歯車が回る）→ 西の島のヘアピン（内がわを抜けるとショートカット）→ スタート
+// 道はせまい（はば 5）。らせんは上下に重なるので、高さの差を 14 m 以上あける
+{
+  const M = mapPt;
+  const RI = 40, RO = 66;          // 内がわ・外がわのらせんの半径
+  const TOP = 24;                  // 頂上の高さ
+  const deg = Math.PI / 180;
+  const ring = (R, a, y, o) => M(Math.cos(a * deg) * R, y, Math.sin(a * deg) * R, o);
+  const pts = [
+    M(-96, 0, -40, { w: 6.5, bk: 1, wl: 0, wr: 0, m: 0 }),  // 0 スタート（東南東へ。外のらせんの下をくぐる）
+    M(-62, 0, -40),
+  ];
+  // 内がわのらせん：θ = -120° から 左回りに 540°、高さ 0 → TOP（30° ごと）
+  for (let a = -120, k = 0; a <= 420; a += 30, k++) {
+    const o = k === 0 ? { w: 5, wl: 1, wr: 1, bk: 0.6 } : undefined;
+    pts.push(ring(RI, a, TOP * (a + 120) / 540, o));
+  }
+  // 頂上：回る歯車の床をこえて、外がわへ（右・左の S 字）
+  pts.push(M(10, TOP, 56, { w: 6.5, bk: 0, wl: 0, wr: 0 }));
+  // 外がわのらせん：θ = 116° から 左回りに 384°、高さ TOP → 0.5
+  const A0 = 116, A1 = 500;
+  for (let a = A0; a <= A1; a += 28) {
+    const y = TOP - (TOP - 0.5) * (a - A0) / (A1 - A0);
+    // 外がわの さく：下に別の道がある所（はじめと終わりの 50°）だけ。ほかは外は雲海
+    const stacked = a < A0 + 60 || a > A1 - 70;
+    pts.push(ring(RO, a, y, { w: 5.5, wl: 1, wr: stacked ? 1 : 0 }));
+  }
+  // 西の島のヘアピン → スタート
+  pts.push(M(-78, 0.2, 24, { w: 6.5, wl: 0, wr: 0, m: 0 }));
+  pts.push(M(-108, 0, 20, { m: 22 }));
+  pts.push(M(-140, 0, 8));
+  pts.push(M(-156, 0, -16));
+  pts.push(M(-142, 0, -40));
+  pts.push(M(-118, 0, -46, { m: 0 }));
+
+  defineCourse(mapDefs({
+    id: 3,
+    name: 'ねじまき タワーサーキット',
+    short: '時計塔のらせん。せまい道と回る歯車！',
+    laps: 3,
+    seed: 41,
+    terCell: 3,
+    baseY: -0.5,
+    pts,
+    blobs: [
+      { X: 0, Y: 0, r: 26, h: 0 },          // 塔の足もとの庭
+      { X: -126, Y: -14, r: 30, h: 0.3 },    // 西の島（ヘアピンの内がわ＝ショートカット）
+    ],
+    ramps: [],
+    dashes: [{ at: 1.0, len: 5, d: 0, hw: 1.8 }, { at: 9.6, len: 5, d: 0, hw: 1.8 }, { at: 22.4, len: 5, d: -1.5, hw: 1.6 }, { at: 31.2, len: 5, d: 0, hw: 1.8 }],
+    boxes: [
+      { at: 4.5, d: [-3, 0, 3] },
+      { at: 15.5, d: [-3, 0, 3] },
+      { at: 26.5, d: [-3, 0, 3] },
+      { at: 35.4, d: [-4, -1.3, 1.3, 4] },
+    ],
+    // 回る歯車（外のらせんの外がわ。歯が道のはしを横切る）
+    movers: [
+      { at: 24.5, d: 8.2, R: 5, n: 8, spd: 0.9, tooth: 1.0 },
+      { at: 28.5, d: 8.2, R: 5, n: 8, spd: -0.9, tooth: 1.0, ph: 0.3 },
+    ],
+    // 頂上の回る床
+    spins: [{ at: 20.9, d: 0, R: 8.5, spd: 0.4 }],
+    noPillars: true,
+    pal: {
+      roadA: 0x7a6a62, roadB: 0x857469, line: 0xf0d9a0, kerbA: 0xc9a040, kerbB: 0x3a3048, cline: 0xffd27a,
+      bridgeSide: 0x8a6a4a, bridgeUnder: 0x4a3a40,
+      wallA: 0xd8b060, wallB: 0x6a4a6a, wallTop: 0xffe0a0,
+      rampA: 0xffd166, rampB: 0xc9603a, rampSide: 0x8a4030, dashA: 0xff8a3a, dashB: 0xffe08a,
+      grass: 0x9a8c86, grassDk: 0x7e706c, grassLt: 0xb0a39a, sand: 0xc2a888,
+      rock: 0x8a7468, rockDk: 0x4e3e48, cloudLo: 0x8a6a8a, cloudTop: 0xd8a8b0, cloudFar: 0xb8889a,
+    },
+    // あらしの前の夕ぐれ：むらさきと だいだい
+    env: {
+      top: [0.22, 0.16, 0.36], bottom: [0.85, 0.5, 0.45], sun: [1.0, 0.5, 0.25], fogCol: [0.7, 0.45, 0.5], fog: [70, 300],
+      light: [0.5, 0.45, -0.6], lightCol: [1.0, 0.78, 0.6], ambLo: [0.45, 0.32, 0.38], ambHi: [0.5, 0.48, 0.8],
+    },
+  }));
+
+  // ---- 飾り ----
+  const brass = hex(0xd8a84a), brassDk = hex(0x8a6230), stone = hex(0x9a8a8e), stoneDk = hex(0x6a5a66), roof = hex(0x4a3060);
+  // XZ 平面で作った形を、たてに起こす（X 軸のまわりに 90°。前が +Z）
+  const upright = (geo) => {
+    const P = geo.pos, N = geo.nor;
+    for (let k = 0; k < P.length; k += 3) { const y = P[k + 1], z = P[k + 2]; P[k + 1] = -z; P[k + 2] = y; }
+    for (let k = 0; k < N.length; k += 3) { const y = N[k + 1], z = N[k + 2]; N[k + 1] = -z; N[k + 2] = y; }
+    return geo;
+  };
+  COURSES[3].decor = function (g) {
+    const K = CourseKit, rng = makeRng(401);
+    // 時計塔（八角形。帯と窓）
+    const TR = 13, TH = 64;
+    g.cyl(T(0, -30, 0, TR, TH + 30, TR), (p, n) => (n[1] > 0.5 ? stoneDk : Math.floor(p[1] * 40) % 6 === 0 ? stoneDk : mixc(stoneDk, stone, clamp(0.4 + p[1], 0, 1))), 8, { flat: true });
+    g.cyl(T(0, TH, 0, TR + 1.5, 2, TR + 1.5), brass, 8, { flat: true });
+    g.cyl(T(0, TH + 2, 0, TR + 1, 20, TR + 1), roof, 8, { top: 0, flat: true });
+    g.cyl(T(0, TH + 21, 0, 0.3, 6, 0.3), brass, 6);
+    g.sphere(T(0, TH + 27.5, 0, 1.2, 1.2, 1.2), brass, 8, 6);
+    Track.colliders.push({ x: 0, z: 0, y: -10, r: TR + 0.5, h: 100 });
+    // 時計の文字盤（4 面）
+    for (let k = 0; k < 4; k++) {
+      const a = k * Math.PI / 2 + Math.PI / 8, fx = Math.sin(a), fz = Math.cos(a), r = TR * Math.cos(Math.PI / 8) + 0.2;
+      g.disc(T(fx * r, 50, fz * r, 8, 1, 8, a, Math.PI / 2), (p) => (Math.hypot(p[0], p[2]) > 0.9 ? brass : hex(0xfff4dc)), 28);
+      for (let h = 0; h < 12; h++) {
+        const b = h * TAU / 12, rx = Math.cos(b) * 6.6, ry = Math.sin(b) * 6.6;
+        g.box(T(fx * (r + 0.1) + Math.cos(a) * rx, 50 + ry, fz * (r + 0.1) - Math.sin(a) * rx, 0.5, 0.5, 0.2, a, 0, b), hex(0x3a3048));
+      }
+    }
+    // 塔に付いた大きな歯車（ゆっくり回る）と、文字盤の針
+    const gearV = (R, n, col, dk) => { const gg = new Geo(); CourseKit.gear(gg, R, n, 0.8, col, dk, R * 0.18); return upright(gg).mesh(); };
+    const gearA = gearV(5, 10, brass, brassDk), gearB = gearV(3.4, 8, hex(0xc0a070), brassDk);
+    const handH = new Geo().box(T(0, 1.9, 0.35, 0.55, 3.8, 0.2), hex(0x3a3048)).mesh();
+    const handM = new Geo().box(T(0, 2.8, 0.45, 0.35, 5.6, 0.2), hex(0x3a3048)).mesh();
+    for (let k = 0; k < 4; k++) {
+      const a = k * Math.PI / 2 + Math.PI / 8, fx = Math.sin(a), fz = Math.cos(a), r = TR * Math.cos(Math.PI / 8) + 0.25;
+      Course.dyn.push({ kind: 'spin', ax: 'z', mesh: handH, x: fx * r, y: 50, z: fz * r, yaw: a, spd: -0.05 });
+      Course.dyn.push({ kind: 'spin', ax: 'z', mesh: handM, x: fx * r, y: 50, z: fz * r, yaw: a, spd: -0.6 });
+      const b = a + Math.PI / 4, gx = Math.sin(b), gz = Math.cos(b);
+      Course.dyn.push({ kind: 'spin', ax: 'z', mesh: gearA, x: gx * (TR + 0.2), y: 34, z: gz * (TR + 0.2), yaw: b, spd: 0.3 * (k % 2 ? 1 : -1) });
+      Course.dyn.push({ kind: 'spin', ax: 'z', mesh: gearB, x: gx * (TR + 0.2) + gz * 7.6, y: 38.5, z: gz * (TR + 0.2) - gx * 7.6, yaw: b, spd: -0.45 * (k % 2 ? 1 : -1), ph: 0.2 });
+    }
+    // 内がわのらせんを支える はり（塔から道の下へ）
+    for (let i = 0; i < Track.N; i += 16) {
+      const p = Track.pointAt(i, 0), r = Math.hypot(p[0], p[2]);
+      if (r > 48 || p[1] < 2) continue;
+      const a = Math.atan2(p[0], p[2]), len = r - TR + 3;
+      g.box(T(Math.sin(a) * (TR + len / 2 - 1), p[1] - 1.6, Math.cos(a) * (TR + len / 2 - 1), 1.0, 1.2, len, a), { top: brassDk, side: brass });
+    }
+    // 外がわのらせん・橋の柱：真下に道がない所だけ
+    for (let i = 0; i < Track.N; i += 26) {
+      if (Track.mg[i] > 0.5) continue;
+      const p = Track.pointAt(i, 0);
+      let clear = true;
+      for (let j = 0; j < Track.N; j += 3) {
+        if (Track.py[j] > p[1] - 4) continue;
+        if (Math.hypot(Track.px[j] - p[0], Track.pz[j] - p[2]) < Track.w[j] + 4) { clear = false; break; }
+      }
+      if (!clear) continue;
+      g.cyl(T(p[0], p[1] - 40, p[2], 0.8, 39, 0.8), (q) => mixc(stoneDk, brassDk, clamp(q[1], 0, 1)), 8);
+    }
+    // 回る歯車（当たる）と、頂上の回る床
+    for (const m of Track.movers) {
+      const gg = new Geo();
+      CourseKit.gear(gg, m.R - 0.4, m.n, 1.0, brass, brassDk, m.tooth);
+      Course.dyn.push({ kind: 'mover', m, mesh: (() => { const q = new Geo(); for (let k = 0; k < gg.pos.length; k += 3) { q.pos.push(gg.pos[k], gg.pos[k + 1] - 0.35, gg.pos[k + 2]); } q.nor = gg.nor; q.col = gg.col; return q.mesh(); })() });
+      g.cyl(T(m.x, m.y - 6, m.z, 0.6, 5.6, 0.6), brassDk, 8);
+    }
+    for (const s of Track.spins) {
+      const gg = new Geo();
+      gg.cyl(T(0, -0.6, 0, s.R, 0.66, s.R), (p, n) => (n[1] > 0.5 ? (Math.floor((Math.atan2(p[2], p[0]) / TAU + 1) * 16) % 2 ? hex(0xb08a50) : hex(0x9a7444)) : brassDk), 32);
+      gg.cyl(T(0, 0.06, 0, 1.6, 0.02, 1.6), brassDk, 12);
+      Course.dyn.push({ kind: 'spinFloor', m: s, mesh: gg.mesh() });
+    }
+    // 西の島の 小さな家
+    for (let k = 0; k < 7; k++) {
+      const a = rng() * TAU, r = rng() * 8, x = 140 + Math.cos(a) * r, z = -14 + Math.sin(a) * r * 1.6; // ショートカットの通り道（東がわ）はあける
+      if (!K.solid(x, z) || !K.far(x, z, 6)) continue;
+      const y = K.H(x, z) - 0.2, s = 1 + rng() * 0.5, yw = rng() * TAU;
+      g.box(T(x, y + 1.4 * s, z, 3 * s, 2.8 * s, 3 * s, yw), hex(0xe8d8c0));
+      g.cyl(T(x, y + 2.8 * s, z, 2.6 * s, 2.6 * s, 2.6 * s, yw + Math.PI / 4), roof, 4, { top: 0, flat: true });
+      Track.colliders.push({ x, z, y, r: 2.2 * s, h: 5 * s });
+    }
+    // 遠くの空に浮かぶ歯車（ゆっくり回る）
+    for (let k = 0; k < 6; k++) {
+      const a = k / 6 * TAU + 0.4, r = 170 + rng() * 60;
+      Course.dyn.push({ kind: 'spin', ax: 'z', mesh: k % 2 ? gearA : gearB, x: Math.cos(a) * r, y: 10 + rng() * 40, z: Math.sin(a) * r, yaw: a + Math.PI / 2, spd: 0.15 * (k % 2 ? 1 : -1) });
+    }
+    K.startGate(g, brass, hex(0x3a3048), stone);
+  };
+  // 光る物：塔の窓・さくの上のランプ
+  COURSES[3].decorGlow = function (g) {
+    for (let y = 6; y < 60; y += 11) for (let k = 0; k < 8; k++) {
+      if ((k + y) % 3 === 0) continue;
+      const a = k * TAU / 8, r = 13 * Math.cos(Math.PI / 8) + 0.05;
+      g.box(T(Math.sin(a) * r, y, Math.cos(a) * r, 1.2, 2.2, 0.15, a), hex(0xffd27a));
+    }
+    for (let i = 0; i < Track.N; i += 20) {
+      for (const sd of [-1, 1]) {
+        const wd = sd < 0 ? Track.wl[i] : Track.wr[i];
+        if (wd < 0.3) continue;
+        const p = Track.pointAt(i, sd * (Track.w[i] + wd + 0.18));
+        g.sphere(T(p[0], p[1] + 1.45, p[2], 0.3, 0.3, 0.3), hex(0xffc060), 6, 4);
+      }
+    }
+  };
+}
+
 // ===== 50_kart.js =====
 // カートの物理（自分・CPU・いつかリモートの人も、すべて同じ kartStep で動く）
 //
@@ -2912,7 +3624,9 @@ const WEIGHT = [
   { name: 'ふつう', acc: 1.0, top: 1.0, hand: 1.0, mass: 1.35 },
   { name: 'おもい', acc: 0.86, top: 1.022, hand: 0.92, mass: 1.75 },
 ];
-const SURF_MUL = [1, 0.97, 0.56, 0.5, 1, 1]; // 道・縁石・草・砂・加速板・ジャンプ台
+const SURF_MUL = [1, 0.97, 0.56, 0.5, 1, 1, 1]; // 道・縁石・草・砂・加速板・ジャンプ台・氷
+// 氷の上：横すべりが残りやすく（ix/iz のへり方がゆっくり）、加速が弱い
+const ICE = { keep: 0.62, decay: 1.3, acc: 0.7 };
 
 function makeKartInput() { return { steer: 0, accel: 0, brake: false, drift: false, item: false }; }
 function copyKartInput(a, b) { b.steer = a.steer; b.accel = a.accel; b.brake = a.brake; b.drift = a.drift; b.item = a.item; return b; }
@@ -2991,6 +3705,8 @@ function kartStep(k, dt) {
   if (k.starT > 0) target *= 1.1;
   if (k.boostT > 0) target = Math.max(target, top * 1.36 * k.boostK);
   const canDrive = !spin && k.stallT <= 0 && Race.state === 'race' || (Race.state === 'finish' && !spin);
+  const onIce = k.grounded && k.surf === SURF.ICE;
+  const offK = k.surf >= 2 && k.surf !== SURF.ICE; // 草・砂など（氷は のぞく）
   if (canDrive && k.grounded) {
     if (inp.brake && !(inp.accel > 0 && k.drift)) {
       if (k.spd > 0.5) k.spd -= 34 * dt;
@@ -3000,10 +3716,10 @@ function kartStep(k, dt) {
       if (k.spd < 0) k.spd += 30 * dt;
       if (k.spd < target) {
         const f = clamp(k.spd / target, 0, 1);
-        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt);
-      } else k.spd = approach(k.spd, target, (k.surf >= 2 ? 26 : 9) * dt);
+        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt * (onIce ? ICE.acc : 1));
+      } else k.spd = approach(k.spd, target, (offK ? 26 : 9) * dt);
     } else {
-      k.spd = approach(k.spd, 0, (k.surf >= 2 ? 14 : 6) * dt);
+      k.spd = approach(k.spd, 0, (offK ? 14 : onIce ? 3 : 6) * dt);
       if (k.spd > target) k.spd = approach(k.spd, target, 20 * dt);
     }
   } else if (k.grounded) {
@@ -3031,8 +3747,15 @@ function kartStep(k, dt) {
     yawRate = k.st * h * Math.sign(k.spd || 1);
     if (!k.grounded) yawRate *= 0.45;
   }
+  const yaw0 = k.yaw;
   if (!spin) k.yaw -= yawRate * dt; // 右へ切る（steer > 0）と yaw が減る（右へ曲がる）
   k.yaw = angDiff(0, k.yaw);
+  // 氷：向きを変えても、前の向きの勢いが横すべりとして残る
+  if (onIce && !spin) {
+    const keep = ICE.keep * k.spd;
+    k.ix += (Math.sin(yaw0) - Math.sin(k.yaw)) * keep;
+    k.iz += (Math.cos(yaw0) - Math.cos(k.yaw)) * keep;
+  }
 
   // ---- ジャンプ・ドリフト開始 ----
   if (driftPress && k.grounded && !spin && Race.state !== 'countdown') {
@@ -3050,7 +3773,7 @@ function kartStep(k, dt) {
   const rx = -nfz, rz = nfx;
   k.x += (nfx * k.spd + rx * slip + k.ix) * dt;
   k.z += (nfz * k.spd + rz * slip + k.iz) * dt;
-  const dec = Math.exp(-(k.grounded ? 4 : 0.6) * dt);
+  const dec = Math.exp(-(onIce ? ICE.decay : k.grounded ? 4 : 0.6) * dt);
   k.ix *= dec; k.iz *= dec;
 
   // ---- 地面 ----
@@ -3075,7 +3798,7 @@ function kartStep(k, dt) {
     }
   } else {
     k.airT += dt;
-    k.vy -= KART.G * dt;
+    k.vy -= KART.G * dt * Track.grav[k.ti];
     k.y += k.vy * dt;
     if (g && k.y <= gy && k.y > gy - 2.5) {
       // 着地
@@ -3101,6 +3824,15 @@ function kartStep(k, dt) {
 
   // ---- 壁・飾り ----
   wallCollide(k);
+  // 回る床：乗っているあいだ、いっしょに回される
+  if (k.grounded) for (const s of Track.spins) {
+    const dx = k.x - s.x, dz = k.z - s.z;
+    if (dx * dx + dz * dz < s.R * s.R && Math.abs(k.y - s.y) < 2) {
+      const a = s.spd * dt, c = Math.cos(a), sn = Math.sin(a);
+      k.x = s.x + dx * c - dz * sn; k.z = s.z + dx * sn + dz * c;
+      k.yaw = angDiff(0, k.yaw - a * 0.5);
+    }
+  }
   // 加速板
   if (k.grounded && k.surf === SURF.DASH && k.boostT < 0.7) { k.boostT = 0.9; k.boostK = 1; if (k === Race.player) Sound.play('dash'); }
   if (k.squash < 1) k.squash = Math.min(1, k.squash + dt * 2.5);
@@ -3147,11 +3879,32 @@ function wallCollide(k) {
   for (const c of Track.colliders) {
     const dx = k.x - c.x, dz = k.z - c.z;
     const rr = c.r + 0.85;
-    if (dx * dx + dz * dz < rr * rr && k.y < (c.y || -99) + c.h + 50) {
+    // 高さ c.y のある物（コースの定義の物）は、その高さのまわりだけ当たる
+    if (dx * dx + dz * dz < rr * rr && (c.y === undefined ? k.y < -99 + c.h + 50 : k.y > c.y - 2 && k.y < c.y + c.h)) {
       const d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
       k.x = c.x + nx * rr; k.z = c.z + nz * rr;
       bounce(k, nx, nz, 0.5);
+    }
+  }
+  // 回る歯車の歯：歯の動きの分も はじかれる
+  if (Track.movers.length) {
+    Track.updateMovers(Race.stepN * Race.STEP);
+    for (const m of Track.movers) {
+      if (Math.abs(k.y - m.y) > 3) continue;
+      const ddx = k.x - m.x, ddz = k.z - m.z, reach = m.R + m.tooth + 1;
+      if (ddx * ddx + ddz * ddz > reach * reach) continue;
+      for (const t of m.teeth) {
+        const dx = k.x - t.x, dz = k.z - t.z, rr = m.tooth + 0.85;
+        if (dx * dx + dz * dz >= rr * rr) continue;
+        const d = Math.hypot(dx, dz) || 1, nx = dx / d, nz = dz / d;
+        k.x = t.x + nx * rr; k.z = t.z + nz * rr;
+        bounce(k, nx, nz, 0.5);
+        // 歯の速さで押される
+        const vx = -(t.z - m.z) * m.spd, vz = (t.x - m.x) * m.spd;
+        const vn = vx * nx + vz * nz;
+        if (vn > 0) { k.ix += nx * vn * 1.2; k.iz += nz * vn * 1.2; }
+      }
     }
   }
 }
@@ -3881,6 +4634,24 @@ function aiFill(k, dt) {
     const ahead = dx * Math.sin(k.yaw) + dz * Math.cos(k.yaw);
     if (ahead > 0 && ahead < 16) { Track.local(it.x, it.z, i, _al); if (Math.abs(_al.d - myD) < 2.4) { A.side = _al.d > myD ? -1 : 1; A.sideT = 0.5; } }
   }
+  // 道の上の当たる物（雪だるまなど）と、回る歯車の歯をよける（走る線もずらしてあるので、ここは近くなってからの念押し）
+  if (Track.obst.length || Track.movers.length) {
+    const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
+    const avoidAt = (x, z, r) => {
+      const dx = x - k.x, dz = z - k.z;
+      if (dx * dx + dz * dz > 324) return;
+      const ahead = dx * fx + dz * fz;
+      if (ahead < 0 || ahead > 14) return;
+      Track.local(x, z, i, _al);
+      if (Math.abs(_al.d - myD) < r + 1.4) { A.side = _al.d > myD ? -1 : 1; A.sideT = 0.4; }
+    };
+    for (const c of Track.obst) avoidAt(c.x, c.z, c.r);
+    for (const m of Track.movers) {
+      const dx = m.x - k.x, dz = m.z - k.z;
+      if (dx * dx + dz * dz > 900) continue;
+      for (const t of m.teeth) avoidAt(t.x, t.z, m.tooth);
+    }
+  }
   off += A.side * 3;
   const lim = Track.w[j] - 1.6;
   off = clamp(off, -lim, lim);
@@ -4548,12 +5319,14 @@ const Save = {
 Save.load();
 
 const Game = {
-  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results
+  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | cupEnd
   time: 0, stT: 0,
   mode: 'gp',       // gp | ta
   char: Save.data.last.char || 0,
   cls: Save.data.last.cls ?? 1,
   course: 0,
+  courseSel: 0,     // コース選びのカーソル（COURSE_LIST の番号。グランプリでは最後が「カップ」）
+  cup: null,        // カップ（4 レースの合計ポイント）：{ idx, list, pts: キャラごとの合計, gain: 前のレースの点, scored }
   sel: 0,           // メニューの選択
   msg: [],          // 画面のまん中に出す文字 {text, t, col}
   newRecord: null,
@@ -4577,6 +5350,7 @@ function startDemo() {
 // ほんとうのレースを始める
 function startRace() {
   Save.data.last.char = Game.char; Save.data.last.cls = Game.cls; Save.write();
+  if (Game.cup) Game.course = Game.cup.list[Game.cup.idx];
   const chars = [Game.char];
   for (let c = 0; c < CHARS.length; c++) if (c !== Game.char) chars.push(c);
   Race.setup({ mode: Game.mode, cls: Game.mode === 'ta' ? 2 : Game.cls, course: Game.course, chars, playerIndex: 0 });
@@ -4612,7 +5386,46 @@ const MENUS = {
     { id: 'chars', label: () => 'キャラをえらぶ' },
     { id: 'title', label: () => 'タイトルへ' },
   ],
+  cupResults: [
+    { id: 'cupnext', label: () => (Game.cup && Game.cup.idx < Game.cup.list.length - 1 ? 'つぎのレースへ' : 'カップのけっかへ') },
+    { id: 'title', label: () => 'タイトルへ' },
+  ],
+  cupEnd: [
+    { id: 'cupagain', label: () => 'もういちど カップ' },
+    { id: 'title', label: () => 'タイトルへ' },
+  ],
 };
+
+// ---------------- コース選びとカップ ----------------
+// コースの並び（COURSES の id）。グランプリでは この下に「カップ」が 1 行つく
+const COURSE_LIST = [0, 1, 2, 3];
+const CUP = { name: 'そらの カップ', list: [0, 1, 2, 3], pts: [10, 8, 6, 5, 4, 3, 2, 1] };
+function courseRows() { return Game.mode === 'gp' ? COURSE_LIST.length + 1 : COURSE_LIST.length; }
+function isCupRow(r) { return Game.mode === 'gp' && r === COURSE_LIST.length; }
+function startCup() {
+  Game.cup = { idx: 0, list: CUP.list.slice(), pts: CHARS.map(() => 0), gain: CHARS.map(() => 0), scored: -1 };
+  startRace();
+}
+// レースが終わったら カップの点を足す（1 レースに 1 回だけ）
+function scoreCup() {
+  const c = Game.cup;
+  if (!c || c.scored === c.idx) return;
+  c.scored = c.idx;
+  c.gain = CHARS.map(() => 0);
+  for (const k of Race.karts) { const p = CUP.pts[k.rank - 1] || 0; c.pts[k.charId] += p; c.gain[k.charId] = p; }
+  if (c.idx === c.list.length - 1) {
+    const r = cupStanding().indexOf(Game.char) + 1;
+    if (!Save.data.cup) Save.data.cup = {};
+    const b = Save.data.cup[Game.cls];
+    if (!b || r < b) { Save.data.cup[Game.cls] = r; Save.write(); }
+  }
+}
+// カップの順位（キャラの番号の並び。点が同じなら 最後のレースの順位が上の方）
+function cupStanding() {
+  const c = Game.cup, last = {};
+  for (const k of Race.karts) last[k.charId] = k.rank;
+  return Race.karts.map((k) => k.charId).sort((a, b) => (c.pts[b] - c.pts[a]) || ((last[a] || 9) - (last[b] || 9)));
+}
 // 上下・決定・タップ。決めた項目の id を返す
 function menuInput(items) {
   const n = items.length;
@@ -4655,9 +5468,22 @@ function update(dt) {
     if (ok) { Sound.play('select'); setState('course'); }
     if (Input.backP) { setState('chars'); Game.sel = Game.char; }
   } else if (S === 'course') {
+    const n = courseRows();
+    let c = Math.min(Game.courseSel, n - 1);
+    if (Input.upP) c = (c + n - 1) % n;
+    if (Input.downP) c = (c + 1) % n;
     let ok = Input.okP;
-    if (Input.tapP) for (const r of menuRects) if (hitRect(r)) ok = true;
-    if (ok) { Sound.play('select'); startRace(); }
+    if (Input.tapP) for (const r of menuRects) if (r.i >= 0 && hitRect(r)) { if (r.i === c) ok = true; else c = r.i; }
+    if (c !== Game.courseSel) { Game.courseSel = c; Game.selT = 0; Sound.play('cursor'); }
+    // カーソルが止まったら、そのコースを うしろに出す（作りなおしは少し重いので すぐにはしない）
+    Game.selT = (Game.selT || 0) + dt;
+    const want = isCupRow(c) ? CUP.list[0] : COURSE_LIST[c];
+    if (Game.selT > 0.35 && Course.id !== want) { Game.course = want; startDemo(); }
+    if (ok) {
+      Sound.play('select');
+      if (isCupRow(c)) startCup();
+      else { Game.cup = null; Game.course = COURSE_LIST[c]; startRace(); }
+    }
     if (Input.backP) { setState(Game.mode === 'gp' ? 'class' : 'chars'); Game.sel = Game.char; }
   } else if (S === 'intro') {
     if ((Input.okP || Input.tapP || Input.driftP) && Game.stT > 0.3) Game.stT = 9;
@@ -4679,15 +5505,24 @@ function update(dt) {
     else if (id === 'retry') startRace();
     else if (id === 'quit') goTitle();
   } else if (S === 'results') {
+    if (Game.cup) scoreCup();
     if (Game.stT < 0.8) return;
-    const id = menuInput(MENUS.results);
+    const id = menuInput(Game.cup ? MENUS.cupResults : MENUS.results);
     if (id === 'retry') startRace();
     else if (id === 'chars') { setState('chars'); Game.sel = Game.char; startDemo(); }
+    else if (id === 'title') goTitle();
+    else if (id === 'cupnext') {
+      if (Game.cup.idx < Game.cup.list.length - 1) { Game.cup.idx++; startRace(); } else setState('cupEnd');
+    }
+  } else if (S === 'cupEnd') {
+    if (Game.stT < 0.8) return;
+    const id = menuInput(MENUS.cupEnd);
+    if (id === 'cupagain') startCup();
     else if (id === 'title') goTitle();
   }
 }
 function hitRect(r) { return Input.tapX >= r.x && Input.tapX <= r.x + r.w && Input.tapY >= r.y && Input.tapY <= r.y + r.h; }
-function goTitle() { setState('title'); startDemo(); }
+function goTitle() { Game.cup = null; setState('title'); startDemo(); }
 
 function updateChars() {
   const n = CHARS.length, cols = 4;
@@ -4742,7 +5577,7 @@ function updateCamera(dt) {
     Cam.snapNext = false;
     return;
   }
-  if (K && (S === 'race' || S === 'pause' || S === 'results')) { if (S !== 'pause') camFollow(K, dt, kartPos(K)); return; }
+  if (K && (S === 'race' || S === 'pause' || S === 'results' || S === 'cupEnd')) { if (S !== 'pause') camFollow(K, dt, kartPos(K)); return; }
   // タイトル：先頭あたりのカートを順に追う
   Game.demoT += dt;
   if (Game.demoT > 9) { Game.demoT = 0; Game.demoK = (Game.demoK + 3) % Race.karts.length; Cam.snapNext = true; }
@@ -4910,7 +5745,7 @@ const miniMap = {
     // スタートの線
     const [sx, sy] = this.map(Track.px[0], Track.pz[0]);
     c.fillStyle = '#2a2a38'; c.fillRect(sx - 5, sy - 1.5, 10, 3);
-    this.cv = cv; this.size = size;
+    this.cv = cv; this.size = size; this.course = Course.id;
   },
   // ワールド → 地図（北が上。x は反対向き）
   map(x, z) { return [-x * this.sc + this.ox, -z * this.sc + this.oy]; },
@@ -4935,7 +5770,7 @@ function drawHud() {
     hud.globalAlpha = k;
     panel(W / 2 - 170, H * 0.18, 340, 64, 20, 'rgba(255,255,255,.9)', '#ffd166');
     txt(Course.def.name, W / 2, H * 0.18 + 24, fs * 1.2, '#22305a', 'center', null);
-    txt(Race.mode === 'ta' ? 'タイムアタック' : Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
+    txt(Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
     hud.globalAlpha = 1;
     drawRaceHud(W, H, fs, small, true);
   } else if (S === 'race' || S === 'pause') {
@@ -4946,6 +5781,7 @@ function drawHud() {
       drawMenu(MENUS.pause, W / 2, H * 0.32, Math.min(300, W * 0.6), fs);
     }
   } else if (S === 'results') drawResults(W, H, fs, small);
+  else if (S === 'cupEnd') drawCupEnd(W, H, fs, small);
 }
 
 function drawTitle(W, H, fs, small) {
@@ -5032,15 +5868,86 @@ function drawClass(W, H, fs, small) {
 function drawCourseSel(W, H, fs, small) {
   const S = Input.safe;
   txt('コースをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
-  const bw = Math.min(420, W * 0.66), bh = small ? 74 : 92, x = W / 2 - bw / 2, y = H * 0.36;
-  panel(x, y, bw, bh, 18, 'rgba(255,209,102,.95)', '#fff');
-  txt('そよかぜサーキット', x + 18, y + 26, fs * 1.1, '#22305a', 'left', null);
-  const sc = Save.course(0);
-  txt(Game.mode === 'ta' ? 'ベスト ' + fmtTime(sc.taTotal) + '　ラップ ' + fmtTime(sc.taLap) : '草原と風車の空島。落ちたら雲海！', x + 18, y + bh - 24, fs * 0.72, '#55628a', 'left', null);
+  const n = courseRows(), cur = Math.min(Game.courseSel, n - 1);
+  const top = S.t + (small ? 46 : 60), bh = Math.min(small ? 44 : 58, (H - S.b - top - 10) / n - 6);
+  const lw = Math.min(360, (W - S.l - S.r) * 0.46), lx = Math.max(S.l + 12, W / 2 - lw - 10);
   menuRects.length = 0;
-  menuRects.push({ x, y, w: bw, h: bh, i: 0 });
-  txt('つぎのコースは じゅんび中…', W / 2, y + bh + 26, fs * 0.7, '#fff', 'center');
+  for (let r = 0; r < n; r++) {
+    const y = top + r * (bh + 6), on = r === cur, cup = isCupRow(r);
+    panel(lx, y, lw, bh, 14, on ? 'rgba(255,209,102,.95)' : cup ? 'rgba(120,60,140,.6)' : 'rgba(30,50,100,.55)', on ? '#fff' : 'rgba(255,255,255,.4)');
+    const name = cup ? '★ ' + CUP.name + '（4コース）' : COURSES[COURSE_LIST[r]].name;
+    txtFit(name, lx + 14, y + bh / 2 + 1, fs * 0.95, lw - 24, on ? '#22305a' : '#fff', 'left', on ? null : undefined);
+    menuRects.push({ x: lx, y, w: lw, h: bh, i: r });
+  }
+  // 右：説明と コースの形
+  const px = lx + lw + 14, pw = Math.min(300, W - S.r - px - 12), py = top, ph = Math.min(n * (bh + 6) - 6, small ? 250 : 320);
+  if (pw > 120) {
+    panel(px, py, pw, ph, 16);
+    const cup = isCupRow(cur);
+    const def = COURSES[cup ? CUP.list[0] : COURSE_LIST[cur]];
+    let ty = py + 20;
+    if (cup) {
+      txtFit('4コースの合計ポイントで きそう', px + 12, ty, fs * 0.72, pw - 24, '#fff', 'left'); ty += fs * 1.1;
+      txtFit('1い 10てん・2い 8てん・3い 6てん…', px + 12, ty, fs * 0.65, pw - 24, '#e8f0ff', 'left'); ty += fs * 1.0;
+      const b = Save.data.cup && Save.data.cup[Game.cls];
+      if (b) { txt('さいこう ' + b + 'い（' + CLASSES[Game.cls].name + '）', px + 12, ty, fs * 0.65, '#ffd166', 'left'); ty += fs * 1.0; }
+      CUP.list.forEach((id, k) => { txtFit((k + 1) + '. ' + COURSES[id].name, px + 12, ty, fs * 0.65, pw - 24, '#fff', 'left'); ty += fs * 0.95; });
+    } else {
+      txtFit(def.short || '', px + 12, ty, fs * 0.68, pw - 24, '#fff', 'left'); ty += fs * 1.1;
+      const sc = Save.course(def.id);
+      const rec = Game.mode === 'ta' ? 'ベスト ' + fmtTime(sc.taTotal) + '　ラップ ' + fmtTime(sc.taLap) : (sc.gp[Game.cls] ? 'さいこう ' + sc.gp[Game.cls] + 'い' : '');
+      if (rec) { txtFit(rec, px + 12, ty, fs * 0.65, pw - 24, '#ffd166', 'left'); ty += fs * 1.0; }
+      // 制御点をつないだ形（北が上）
+      const ms = Math.min(pw - 24, py + ph - ty - 10);
+      if (ms > 40) drawCourseShape(def, px + pw / 2 - ms / 2, ty, ms);
+    }
+  }
+  txt(Input.touchMode ? 'もういちど タップで けってい' : '↑↓ でえらぶ　Enter / X でけってい', W / 2, H - S.b - 14, fs * 0.65, '#fff', 'center');
   backBtn(W, H);
+}
+// コースの形の小さな絵（制御点をなめらかにつなぐ。北が上）
+function drawCourseShape(def, x, y, size) {
+  const P = def.pts.map((p) => [-p[0], -p[2]]);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const [a, b] of P) { x0 = Math.min(x0, a); x1 = Math.max(x1, a); y0 = Math.min(y0, b); y1 = Math.max(y1, b); }
+  const sc = (size - 12) / Math.max(x1 - x0, y1 - y0), ox = x + 6 + ((size - 12) - (x1 - x0) * sc) / 2, oy = y + 6 + ((size - 12) - (y1 - y0) * sc) / 2;
+  const m = (p) => [ox + (p[0] - x0) * sc, oy + (p[1] - y0) * sc];
+  hud.beginPath();
+  const n = P.length;
+  for (let i = 0; i <= n; i++) {
+    const a = m(P[i % n]), b = m(P[(i + 1) % n]);
+    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    if (i === 0) hud.moveTo(mid[0], mid[1]); else hud.quadraticCurveTo(a[0], a[1], mid[0], mid[1]);
+  }
+  hud.lineJoin = 'round';
+  hud.strokeStyle = 'rgba(30,40,80,.8)'; hud.lineWidth = 7; hud.stroke();
+  hud.strokeStyle = '#f4f1ea'; hud.lineWidth = 3.5; hud.stroke();
+  const s0 = m(P[0]);
+  hud.fillStyle = '#ffd166'; hud.beginPath(); hud.arc(s0[0], s0[1], 4.5, 0, TAU); hud.fill();
+}
+
+// カップの最終けっか
+function drawCupEnd(W, H, fs, small) {
+  const S = Input.safe;
+  hud.fillStyle = 'rgba(20,30,60,.45)'; hud.fillRect(0, 0, W, H);
+  txt(CUP.name + '　けっか', W / 2, S.t + 26, fs * 1.3, '#ffd166', 'center');
+  const order = cupStanding(), c = Game.cup;
+  const pw = Math.min(420, W * 0.5), x0 = S.l + 16 + Math.max(0, (W - S.l - S.r - 32 - pw - Math.min(260, W * 0.3)) / 2);
+  const rh = small ? (H - S.t - S.b - 60) / 8 : 34, y0 = S.t + 48;
+  order.forEach((ch, i) => {
+    if (Game.stT < i * 0.1) return;
+    const y = y0 + i * rh, me = ch === Game.char;
+    panel(x0, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
+    const col = me ? '#22305a' : '#fff', st = me ? null : undefined;
+    txt((i + 1) + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, col, 'left', st);
+    hud.fillStyle = CHARS[ch].ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
+    txt(CHARS[ch].name, x0 + 78, y + rh / 2 - 1, fs * 0.85, col, 'left', st);
+    txt(c.pts[ch] + 'てん', x0 + pw - 12, y + rh / 2 - 1, fs * 0.85, col, 'right', st);
+  });
+  const r = order.indexOf(Game.char) + 1;
+  const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
+  txt(r === 1 ? 'カップ ゆうしょう！' : r <= 3 ? r + 'い！ ひょうしょうだい！' : r + 'い　つぎは ゆうしょう！', mx, S.t + 70, fs * 1.0, '#fff', 'center');
+  drawMenu(MENUS.cupEnd, mx, S.t + 110, Math.min(240, W * 0.28), fs * 0.85);
 }
 
 function drawRaceHud(W, H, fs, small, intro) {
@@ -5077,7 +5984,7 @@ function drawRaceHud(W, H, fs, small, intro) {
   }
   // ミニマップ
   const ms = small ? 112 : 160;
-  if (!miniMap.cv || miniMap.size !== ms) miniMap.build(ms);
+  if (!miniMap.cv || miniMap.size !== ms || miniMap.course !== Course.id) miniMap.build(ms);
   const mx = W - S.r - pad - ms, my = Race.mode !== 'ta' ? T0 + (small ? 48 : 74) : T0;
   hud.globalAlpha = 0.9;
   hud.drawImage(miniMap.cv, mx, my, ms, ms);
@@ -5183,13 +6090,15 @@ function drawResults(W, H, fs, small) {
     txt(k.rank + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, c, 'left', st);
     hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
     txt(k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
-    txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), x0 + pw - 12, y + rh / 2 - 1, fs * 0.85, c, 'right', st);
+    txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), x0 + pw - 12 - (Game.cup ? fs * 4.6 : 0), y + rh / 2 - 1, fs * 0.85, c, 'right', st);
+    if (Game.cup) txt('+' + Game.cup.gain[k.charId] + '　' + Game.cup.pts[k.charId], x0 + pw - 12, y + rh / 2 - 1, fs * 0.8, me ? '#b0662a' : '#ffd166', 'right', st);
   });
   const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
   const msg = P.rank === 1 ? 'やったね！ 1い！' : P.rank <= 3 ? P.rank + 'い！ ひょうしょうだい！' : 'つぎは もっと上へ！';
   txt(msg, mx, S.t + 70, fs * 1.0, '#fff', 'center');
   if (Game.newRecord && Game.time % 1 < 0.7) txt('じこベスト！', mx, S.t + 100, fs * 0.9, '#ff8a7a', 'center');
-  drawMenu(MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
+  if (Game.cup) txt(CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　ごうけい ' + Game.cup.pts[Game.char] + 'てん', mx, S.t + 44, fs * 0.7, '#ffd166', 'center');
+  drawMenu(Game.cup ? MENUS.cupResults : MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
 }
 
 // ---------------- メインループ ----------------
@@ -5216,7 +6125,7 @@ function stepFrame(dt) {
   if (Race.player && Race.player.ctrl.poll) Race.player.ctrl.poll();
   update(dt);
   const S = Game.state;
-  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'chars' || S === 'class' || S === 'course';
+  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'cupEnd' || S === 'chars' || S === 'class' || S === 'course';
   if (run && Race.state !== 'idle') Race.update(dt);
   // タイトルの背景のレースは、終わったらやり直す
   if ((S === 'title' || S === 'settings' || S === 'chars' || S === 'class' || S === 'course') && Race.mode === 'demo' && Race.raceT > 200) startDemo();
@@ -5243,7 +6152,8 @@ function boot() {
   startDemo();
   window.KART = {
     Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, BgmTrack, Engine, CHARS, CLASSES, Save, Items, debug,
-    simulate, startRace, startDemo, goTitle, setState, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
+    simulate, startRace, startDemo, goTitle, setState, startCup, COURSES, COURSE_LIST, setupAI,
+    renderOnly() { render(); drawHud(); }, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）
     step(sec) { const n = Math.round(sec / (1 / 60)); for (let i = 0; i < n; i++) stepFrame(1 / 60); render(); drawHud(); clearPressed(); },
   };

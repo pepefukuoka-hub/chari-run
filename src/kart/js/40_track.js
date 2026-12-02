@@ -5,9 +5,15 @@
 //     bk: バンク（傾き）の強さ（1 で カーブに合わせて自動。0 で平ら）
 //     wl / wr: 左 / 右の壁（道のふちから何 m 外か。0 で壁なし）
 //     m:  道のふちから何 m まで地面（島）があるか（0 で地面なし＝橋。落ちると雲海）
+//     ice: 1 で 凍った道（すべる。50_kart.js）。gr: 重力の倍率（1 がふつう。0.4 などで ふわふわ）
+// ほかに（すべて省略可）：
+//   blobs の { flat: 高さ, ice: true }：その円の中の地面を平らにして、凍った湖にする
+//   colliders：コースの定義にのせる当たる物（雪だるまなど）{ X, Y（地図の向き）か at と d, r, h, kind }。道の上の物は CPU がよける
+//   movers：動く当たる物（回る歯車）{ at, d, R, n, spd, tooth }。Track.movers（updateMovers で歯の位置を出す）
+//   spins：回る床 { at, d, R, spd }。上に乗ったカートを回す
 // 進む向きに見て、右が +d（横のずれ）。x-z 平面で前が (sin yaw, cos yaw) のとき、右は (-cos yaw, sin yaw)
-const SURF = { ROAD: 0, KERB: 1, GRASS: 2, SAND: 3, DASH: 4, RAMP: 5 };
-const SURF_NAME = ['road', 'kerb', 'grass', 'sand', 'dash', 'ramp'];
+const SURF = { ROAD: 0, KERB: 1, GRASS: 2, SAND: 3, DASH: 4, RAMP: 5, ICE: 6 };
+const SURF_NAME = ['road', 'kerb', 'grass', 'sand', 'dash', 'ramp', 'ice'];
 const KERB_W = 1.1;            // 縁石のはば
 const COURSES = [];
 function defineCourse(def) { COURSES[def.id] = def; return def; }
@@ -19,6 +25,8 @@ const Track = {
   px: null, py: null, pz: null, tx: null, tz: null, slope: null, w: null, wl: null, wr: null, mg: null, curv: null, yaw: null,
   line: null,          // CPU の走る線（横のずれ）
   ramps: [], dashes: [], boxes: [], colliders: [],
+  ice: null, grav: null,  // 凍った道（0/1）、重力の倍率（制御点の ice / gr から）
+  movers: [], spins: [], obst: [], moverT: -1,
   grid: null, gcell: 12, gx0: 0, gz0: 0, gnx: 0, gnz: 0,
   ter: null,           // 地面（島）の高さの格子
   minY: 0,
@@ -36,7 +44,7 @@ const Track = {
       return dflt;
     };
     // 各制御点の設定を決める（書いていない項目は 前の点を引きつぐ）
-    const cp = P.map((p, i) => ({ x: p[0], y: p[1], z: p[2], w: opt(i, 'w', 7), bk: opt(i, 'bk', 1), wl: opt(i, 'wl', 0), wr: opt(i, 'wr', 0), m: opt(i, 'm', 26) }));
+    const cp = P.map((p, i) => ({ x: p[0], y: p[1], z: p[2], w: opt(i, 'w', 7), bk: opt(i, 'bk', 1), wl: opt(i, 'wl', 0), wr: opt(i, 'wr', 0), m: opt(i, 'm', 26), ice: opt(i, 'ice', 0), gr: opt(i, 'gr', 1) }));
     // Catmull-Rom で細かくたどり、長さをはかる
     const cr = (a, b, c, d, t) => {
       const t2 = t * t, t3 = t2 * t;
@@ -52,6 +60,7 @@ const Track = {
         dense.push({
           x: cr(a.x, b.x, c.x, d.x, t), y: cr(a.y, b.y, c.y, d.y, t), z: cr(a.z, b.z, c.z, d.z, t),
           w: lerp(b.w, c.w, s), bk: lerp(b.bk, c.bk, s), wl: lerp(b.wl, c.wl, s), wr: lerp(b.wr, c.wr, s), m: lerp(b.m, c.m, s),
+          ice: b.ice, gr: lerp(b.gr, c.gr, s),
         });
       }
     }
@@ -67,6 +76,7 @@ const Track = {
     const F = (k) => new Float32Array(N);
     const px = this.px = F(), py = this.py = F(), pz = this.pz = F();
     const w = this.w = F(), wl = this.wl = F(), wr = this.wr = F(), mg = this.mg = F(), bk = F();
+    const ice = this.ice = new Uint8Array(N), grav = this.grav = F();
     let j = 0;
     for (let i = 0; i < N; i++) {
       const s = (i / N) * total;
@@ -75,6 +85,7 @@ const Track = {
       const t = (s - acc[j]) / (acc[j + 1] - acc[j] || 1);
       px[i] = lerp(a.x, b.x, t); py[i] = lerp(a.y, b.y, t); pz[i] = lerp(a.z, b.z, t);
       w[i] = lerp(a.w, b.w, t); wl[i] = lerp(a.wl, b.wl, t); wr[i] = lerp(a.wr, b.wr, t); mg[i] = lerp(a.m, b.m, t); bk[i] = lerp(a.bk, b.bk, t);
+      ice[i] = a.ice ? 1 : 0; grav[i] = lerp(a.gr, b.gr, t);
     }
     this.step = total / N;
     this.acc = acc;
@@ -113,8 +124,67 @@ const Track = {
         this.boxes.push({ x: p[0], y: p[1] + 1.1, z: p[2], i, t: 0, gone: 0, spin: this.boxes.length });
       }
     }
-    this.colliders = (def.colliders || []).slice();
+    this.buildExtras(def);
     this.buildTerrain();
+  },
+  // 当たる物・動く物・回る床（コースの定義から）。道の上の物は CPU の走る線をずらしてよける
+  buildExtras(def) {
+    const posOf = (c) => {
+      if (c.at !== undefined || c.s !== undefined) { const i = this.idxAt(this.sOf(c)); const p = this.pointAt(i, c.d || 0); return [p[0], p[1], p[2], i]; }
+      const x = c.X !== undefined ? -c.X : c.x, z = c.Y !== undefined ? c.Y : c.z;
+      const i = this.nearest(x, z, c.y ?? null, 4);
+      return [x, c.y ?? (i >= 0 ? this.py[i] : 0), z, i];
+    };
+    this.colliders = (def.colliders || []).map((c) => {
+      const [x, y, z, i] = posOf(c);
+      return { x, y, z, r: c.r || 1, h: c.h || 2, kind: c.kind || '', i };
+    });
+    this.obst = this.colliders.filter((c) => c.i >= 0 && Math.abs(this.local(c.x, c.z, c.i, this._l).d) < this.w[c.i] + KERB_W + c.r);
+    this.movers = (def.movers || []).map((m) => {
+      const [x, y, z, i] = posOf(m);
+      const n = m.n || 6;
+      return { x, y, z, i, R: m.R || 6, n, spd: m.spd || 1, tooth: m.tooth || 1.1, ph: m.ph || 0, a: 0, teeth: Array.from({ length: n }, () => ({ x, z })) };
+    });
+    // 歯車の まん中（歯のない所）も当たる
+    for (const m of this.movers) this.colliders.push({ x: m.x, y: m.y - 1, z: m.z, r: m.R - 0.9, h: 4, kind: 'gearBody', i: m.i });
+    this.spins = (def.spins || []).map((m) => { const [x, y, z, i] = posOf(m); return { x, y, z, i, R: m.R || 7, spd: m.spd || 0.6 }; });
+    this.moverT = -1;
+    this.updateMovers(0);
+    // 凍った道では カーブの手前で早めにゆるめる
+    for (let i = 0; i < this.N; i++) if (this.ice[i]) this.vmax[i] *= 0.82;
+    // 道の上の当たる物：CPU の走る線を 物の反対がわへ寄せる
+    // 回る歯車は、歯がとどく いちばん内がわを 当たる物として あつかう
+    const avoid = this.obst.map((c) => ({ i: c.i, d: this.local(c.x, c.z, c.i, this._l).d, r: c.r }));
+    for (const m of this.movers) {
+      const d0 = this.local(m.x, m.z, m.i, this._l).d;
+      avoid.push({ i: m.i, d: d0 - Math.sign(d0) * m.R, r: m.tooth + 0.4 });
+    }
+    if (avoid.length) {
+      const N = this.N, push = new Float32Array(N), wt = new Float32Array(N);
+      for (const c of avoid) {
+        const d0 = c.d;
+        const side = d0 > 0 ? -1 : 1;
+        const want = clamp((d0 + side * (c.r + 2.6)) / this.w[c.i], -0.85, 0.85);
+        for (let k = -26; k <= 14; k++) {
+          const j = this.wrap(c.i + Math.round(k / this.step));
+          const f = k < 0 ? smooth(1 - (-k) / 26) : smooth(1 - k / 14);
+          if (f > wt[j]) { wt[j] = f; push[j] = want; }
+        }
+      }
+      for (let i = 0; i < N; i++) this.line[i] = lerp(this.line[i], push[i], wt[i]);
+    }
+  },
+  // 動く物の位置を、時間 t（秒）から決める（同じ t なら いつも同じ位置）
+  updateMovers(t) {
+    if (t === this.moverT) return;
+    this.moverT = t;
+    for (const m of this.movers) {
+      m.a = m.ph + t * m.spd;
+      for (let k = 0; k < m.n; k++) {
+        const a = m.a + k * TAU / m.n;
+        m.teeth[k].x = m.x + Math.cos(a) * m.R; m.teeth[k].z = m.z + Math.sin(a) * m.R;
+      }
+    }
   },
   // 制御点の番号（小数で間も）→ 長さ s
   sAt(at) {
@@ -212,7 +282,7 @@ const Track = {
         const f = Math.min(1, Math.abs(l.u) / this.step);
         const y0 = this.py[i] + d * this.slope[i], y1 = this.py[j] + d * this.slope[j];
         let y = lerp(y0, y1, f);
-        let surf = ad > w ? SURF.KERB : SURF.ROAD;
+        let surf = ad > w ? SURF.KERB : this.ice[i] ? SURF.ICE : SURF.ROAD;
         // ジャンプ台
         for (const r of this.ramps) {
           let k = this.wrap(i - r.i);
@@ -261,7 +331,7 @@ const Track = {
     for (const b of def.blobs || []) { x0 = Math.min(x0, b.x - b.r); x1 = Math.max(x1, b.x + b.r); z0 = Math.min(z0, b.z - b.r); z1 = Math.max(z1, b.z + b.r); }
     x0 = Math.floor(x0 / cell) * cell - cell; z0 = Math.floor(z0 / cell) * cell - cell;
     const nx = Math.ceil((x1 - x0) / cell) + 3, nz = Math.ceil((z1 - z0) / cell) + 3;
-    const h = new Float32Array(nx * nz), land = new Uint8Array(nx * nz), sand = new Uint8Array(nx * nz);
+    const h = new Float32Array(nx * nz), land = new Uint8Array(nx * nz), sand = new Uint8Array(nx * nz), iceT = new Uint8Array(nx * nz);
     const rng = makeRng(def.seed || 1);
     const ph = [rng() * 10, rng() * 10, rng() * 10];
     const base = (x, z) => {
@@ -294,6 +364,16 @@ const Track = {
         const t = smooth(clamp((lat - w - KERB_W) / 20, 0, 1));
         h[k] = lerp(edgeH, base(x, z), ad > 60 ? 1 : t);
         void ad;
+        // 平らな所（凍った湖など）：まわりから なめらかに その高さへ
+        for (const b of def.blobs || []) {
+          if (b.flat === undefined) continue;
+          const q = Math.hypot(x - b.x, z - b.z) / b.r;
+          if (q < 1.15 && lat > w + KERB_W) {
+            const f = smooth(clamp((1.15 - q) / 0.3, 0, 1)) * clamp((lat - w - KERB_W) / 3, 0, 1);
+            h[k] = lerp(h[k], b.flat, f);
+            if (b.ice && q < 1) iceT[k] = 1;
+          }
+        }
       }
     }
     // 砂：島のふちの近く
@@ -302,9 +382,9 @@ const Track = {
       if (!land[k]) continue;
       let edge = false;
       for (let a = -2; a <= 2 && !edge; a++) for (let b = -2; b <= 2; b++) { const q = (gz + a) * nx + gx + b; if (q >= 0 && q < land.length && !land[q]) { edge = true; break; } }
-      sand[k] = edge ? 1 : 0;
+      sand[k] = edge && !iceT[k] ? 1 : 0;
     }
-    this.ter = { x0, z0, cell, nx, nz, h, land, sand };
+    this.ter = { x0, z0, cell, nx, nz, h, land, sand, ice: iceT };
   },
   nearestBrute(x, z) {
     let best = 0, bd = Infinity;
@@ -328,7 +408,8 @@ const Track = {
   terSurf(x, z) {
     const T0 = this.ter;
     const gx = Math.round((x - T0.x0) / T0.cell), gz = Math.round((z - T0.z0) / T0.cell);
-    return T0.sand[gz * T0.nx + gx] ? SURF.SAND : SURF.GRASS;
+    const k = gz * T0.nx + gx;
+    return T0.ice[k] ? SURF.ICE : T0.sand[k] ? SURF.SAND : SURF.GRASS;
   },
 
   // ---- CPU の走る線：カーブの内側をなめらかに通る（-1〜1 を道のはばにかける）----
