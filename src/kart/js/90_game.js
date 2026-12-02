@@ -36,7 +36,10 @@ const Game = {
   demoT: 0, demoK: 0,
   fps: 60, cpuMs: 0,
 };
-function setState(s) { Game.state = s; Game.stT = 0; Game.sel = 0; menuRects.length = 0; }
+function setState(s) {
+  Game.state = s; Game.stT = 0; Game.sel = 0; menuRects.length = 0;
+  if (s === 'title' || s === 'chars' || s === 'course') BgmTrack.stop(); // 曲ファイルはレースの間だけ
+}
 function showMsg(text, dur = 1.6, col = '#fff') { Game.msg.push({ text, t: 0, dur, col }); }
 
 // ---------------- タイトルの背景：CPU だけのレース ----------------
@@ -56,6 +59,7 @@ function startRace() {
   Game.newRecord = null;
   setState('intro');
   Music.setStyle({ bpm: 150, key: 0 });
+  if (COURSE_BGM[Game.course]) BgmTrack.play(COURSE_BGM[Game.course]); else BgmTrack.stop();
 }
 
 // ---------------- メニュー ----------------
@@ -714,7 +718,7 @@ function boot() {
   Course.build(0);
   startDemo();
   window.KART = {
-    Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, Engine, CHARS, CLASSES, Save, Items, debug,
+    Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, BgmTrack, Engine, CHARS, CLASSES, Save, Items, debug,
     simulate, startRace, startDemo, goTitle, setState, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）
     step(sec) { const n = Math.round(sec / (1 / 60)); for (let i = 0; i < n; i++) stepFrame(1 / 60); render(); drawHud(); clearPressed(); },

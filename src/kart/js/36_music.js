@@ -58,12 +58,14 @@ const Music = (() => {
       pitch = Math.pow(2, key / 12);
       STEP = 60 / bpm / 2;
       this.key = key; this.bpm = bpm;
+      if (typeof BgmTrack !== 'undefined') BgmTrack.setFast(bpm >= 160); // ファイナルラップ
     },
     key: 0, bpm: 150,
     update() {
       const ctx = Sound.ctx;
       if (!ctx || !this.playing || ctx.state !== 'running') return;
-      if (!Sound.bgmOn) { this.next = ctx.currentTime + 0.1; return; } // 止めている間は進めない
+      if (typeof BgmTrack !== 'undefined') BgmTrack.sync();
+      if (!Sound.bgmOn || (typeof BgmTrack !== 'undefined' && BgmTrack.on)) { this.next = ctx.currentTime + 0.1; return; } // 止めている間・曲ファイルを鳴らしている間は進めない
       // タブを離れていたら先頭からではなく今から再開
       if (this.next < ctx.currentTime - 0.2) this.next = ctx.currentTime + 0.05;
       while (this.next < ctx.currentTime + 0.25) {

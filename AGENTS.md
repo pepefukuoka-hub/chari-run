@@ -5,6 +5,7 @@
 - `docs/koron/index.html`：ころんの空島アドベンチャー（下の「構成」）
 - `docs/kart/index.html`：ころんの そらカート（`src/kart/` に同じ形でまとめる：`src/kart/js/*.js`、`src/kart/template.html`、`src/kart/style.css`）
 - 2本のゲームは別々のページで、片方の重さがもう片方に影響しない。保存（localStorage）は同じ場所を使うので、キーの名前の頭は `koron-`（ころん）と `kart-`（カート）で分ける。
+- 曲などのファイルは `src/kart/assets/` に置くと、ビルドで base64 にして1ファイルに埋めこまれる（JS から `ASSETS['ファイル名']`）。コースの曲は `src/kart/js/37_bgmtrack.js` の `COURSE_BGM` で決める。
 - `npm run build` で全部、`node build.mjs koron` ／ `node build.mjs kart` で片方だけ作れる。
 
 ## ころんの空島アドベンチャー
