@@ -2313,6 +2313,35 @@ const Track = {
       const d0 = this.local(m.x, m.z, m.i, this._l).d;
       avoid.push({ i: m.i, d: d0 - Math.sign(d0) * m.R, r: m.tooth + 0.4 });
     }
+    this.applyAvoid(avoid);
+    this.colN = this.colliders.length;
+  },
+  // 飾り（decor）があとから足した当たる物の仕上げ。高さ y を書いていない物は、その場所の地面の高さを入れる
+  // （書いていないと 50_kart.js で高さの判定ができず、当たらなかった）。道の上・道のすぐそばの物は CPU がよける
+  // 飾りは Course.build で Track.build のあとに足されるので、最初に当たり判定をするときに 1 回だけ呼ぶ（colN でおぼえる）
+  fixColliders() {
+    if (this.colN === this.colliders.length) return;
+    const add = [];
+    for (let n = this.colN || 0; n < this.colliders.length; n++) {
+      const c = this.colliders[n];
+      if (c.i === undefined) c.i = this.nearest(c.x, c.z, c.y ?? null, 4);
+      if (c.y === undefined) {
+        const h = this.terH(c.x, c.z);
+        c.y = h !== null ? h : c.i >= 0 ? this.py[c.i] : 0;
+      }
+      if (c.i < 0) continue;
+      const d = this.local(c.x, c.z, c.i, this._l).d;
+      // 道（縁石まで）に かかる物だけ（buildExtras の obst と同じ決め方。高さが道とちがう物＝下の島の物は のぞく）
+      if (Math.abs(d) < this.w[c.i] + KERB_W + c.r && Math.abs(c.y - this.py[c.i]) < 6) {
+        this.obst.push(c);
+        add.push({ i: c.i, d, r: c.r });
+      }
+    }
+    this.applyAvoid(add);
+    this.colN = this.colliders.length;
+  },
+  // CPU の走る線を、当たる物の反対がわへ寄せる（avoid：{ i, d, r } の列）
+  applyAvoid(avoid) {
     if (avoid.length) {
       const N = this.N, push = new Float32Array(N), wt = new Float32Array(N);
       for (const c of avoid) {
@@ -3907,11 +3936,13 @@ function wallCollide(k) {
       bounce(k, nx, nz, 0.45);
     }
   }
+  // 飾りがあとから足した当たる物に 高さ（c.y）を入れる（最初の 1 回だけ。40_track.js）
+  Track.fixColliders();
   for (const c of Track.colliders) {
     const dx = k.x - c.x, dz = k.z - c.z;
     const rr = c.r + 0.85;
-    // 高さ c.y のある物（コースの定義の物）は、その高さのまわりだけ当たる
-    if (dx * dx + dz * dz < rr * rr && (c.y === undefined ? k.y < -99 + c.h + 50 : k.y > c.y - 2 && k.y < c.y + c.h)) {
+    // その物の高さのまわりだけ当たる（ジャンプで上を とびこえられる・下の島の物には当たらない）
+    if (dx * dx + dz * dz < rr * rr && k.y > c.y - 2 && k.y < c.y + c.h) {
       const d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
       k.x = c.x + nx * rr; k.z = c.z + nz * rr;
@@ -4109,6 +4140,83 @@ function camLook(ex, ey, ez, tx, ty, tz, fov) {
   Cam.target[0] = tx; Cam.target[1] = ty; Cam.target[2] = tz;
   Cam.fov = fov || 0.8;
   Cam.snapNext = true;
+}
+
+// ---------- スタート前のコース紹介（グランプリ・タイムアタック）----------
+// 1) 高い所から コース全体を見る → 2) コースの上を スタートへ向かって飛ぶ → 3) 自分のカートへ まわりこんで うしろへ
+const INTRO = { wide: 1.6, fly: 3.4, swoop: 2.2 };
+function introLen() { return INTRO.wide + INTRO.fly + INTRO.swoop; }
+const _ib = { id: -1, cx: 0, cy: 0, cz: 0, ext: 100 };
+function introBounds() {
+  if (_ib.id === Course.id && _ib.N === Track.N) return _ib;
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity, y = 0;
+  for (let i = 0; i < Track.N; i++) { x0 = Math.min(x0, Track.px[i]); x1 = Math.max(x1, Track.px[i]); z0 = Math.min(z0, Track.pz[i]); z1 = Math.max(z1, Track.pz[i]); y += Track.py[i]; }
+  _ib.id = Course.id; _ib.N = Track.N;
+  _ib.cx = (x0 + x1) / 2; _ib.cz = (z0 + z1) / 2; _ib.cy = y / Track.N; _ib.ext = Math.max(x1 - x0, z1 - z0);
+  return _ib;
+}
+const _ie = [0, 0, 0], _it = [0, 0, 0];
+// 3) の始まりの形（カートの前・ななめ上）
+function introSwoop(u, p) {
+  const ang = p[3] + Math.PI * (1 - u) * 1.2;
+  const dist = lerp(14, 5.6, u), h = lerp(6, 2.4, u);
+  _ie[0] = p[0] - Math.sin(ang) * dist; _ie[1] = p[1] + h; _ie[2] = p[2] - Math.cos(ang) * dist;
+  _it[0] = p[0]; _it[1] = p[1] + 0.9; _it[2] = p[2];
+  return lerp(0.9, 1.08, u);
+}
+// 2) コースの上を飛ぶ形：スタートの 0.34 周 手前から、スタートの少し手前まで
+function introFly(u) {
+  const N = Track.N;
+  const i = Track.wrap(Math.round((-0.34 + 0.3 * u) * N));
+  const j = Track.wrap(i + Math.round(34 / Track.step));
+  const side = (1 - u) * 7;
+  _ie[0] = Track.px[i] + Track.tz[i] * side; _ie[1] = Track.py[i] + lerp(16, 7, u); _ie[2] = Track.pz[i] - Track.tx[i] * side;
+  _it[0] = Track.px[j]; _it[1] = Track.py[j] + 1; _it[2] = Track.pz[j];
+  return 1.0;
+}
+function camIntro(T, k) {
+  const p = kartPos(k);
+  let fov;
+  if (T < INTRO.wide) {
+    // 1) 高い所から ぐるっと
+    const b = introBounds(), u = T / INTRO.wide;
+    const a = Track.yaw[0] + 2.2 + u * 0.35, r = clamp(b.ext * 0.55, 70, 190);
+    _ie[0] = b.cx + Math.sin(a) * r; _ie[1] = b.cy + r * 0.55; _ie[2] = b.cz + Math.cos(a) * r;
+    _it[0] = b.cx; _it[1] = b.cy; _it[2] = b.cz;
+    fov = 0.95;
+  } else if (T < INTRO.wide + INTRO.fly) {
+    fov = introFly(smooth((T - INTRO.wide) / INTRO.fly));
+  } else {
+    // 3) 飛んできた所から カートへ（はじめの 4 割で つなぐ）
+    const u = smooth(clamp((T - INTRO.wide - INTRO.fly) / (INTRO.swoop - 0.2), 0, 1));
+    introFly(1);
+    const ex = _ie[0], ey = _ie[1], ez = _ie[2], tx = _it[0], ty = _it[1], tz = _it[2];
+    fov = introSwoop(u, p);
+    const w = smooth(clamp(u / 0.4, 0, 1));
+    _ie[0] = lerp(ex, _ie[0], w); _ie[1] = lerp(ey, _ie[1], w); _ie[2] = lerp(ez, _ie[2], w);
+    _it[0] = lerp(tx, _it[0], w); _it[1] = lerp(ty, _it[1], w); _it[2] = lerp(tz, _it[2], w);
+    fov = lerp(1.0, fov, w);
+  }
+  camLook(_ie[0], _ie[1], _ie[2], _it[0], _it[1], _it[2], fov);
+  Cam.yaw = p[3]; Cam.y = p[1];
+  Cam.snapNext = false;
+}
+
+// ---------- 表彰台を、画面の rect（CSS ピクセル）の中に おさまるように映す ----------
+// P: podiumPos()（台のまん中と向き）。台の前（+z がわ）から少し見下ろす
+function camPodium(P, rect, W, H, t) {
+  const fov = 0.62, ty = Math.tan(fov / 2), tx = ty * (W / H);
+  const yaw = P[3] + Math.PI, fx = Math.sin(yaw), fz = Math.cos(yaw);
+  // 映したい大きさ：はば 10 m・高さ 5.4 m（台とカート）
+  const D = Math.max(5.2 / (tx * (rect.w / W)), 2.7 / (ty * (rect.h / H)), 8);
+  const cx = P[0], cy = P[1] + 1.6, cz = P[2];
+  // rect のまん中に 台のまん中がくるよう、カメラごと横・たてに ずらす
+  const nx = ((rect.x + rect.w / 2) / W) * 2 - 1, ny = 1 - ((rect.y + rect.h / 2) / H) * 2;
+  const rxv = -(-fz), rzv = -fx; // カメラの右（台を前から見たとき）
+  const sx = -nx * D * tx, sy = -ny * D * ty;
+  const sway = Math.sin(t * 0.4) * 0.6;
+  const ex = cx + fx * D + rxv * (sx + sway), ey = cy + D * 0.16 + sy, ez = cz + fz * D + rzv * (sx + sway);
+  camLook(ex, ey, ez, cx + rxv * sx, cy + sy, cz + rzv * sx, fov);
 }
 
 // ===== 60_models.js =====
@@ -4329,7 +4437,28 @@ function buildKartModels() {
     }
     Models.millBlades = gg.mesh();
   }
+  // 紙ふぶきの 1 枚（白。色は描くときに tint でつける）
+  Models.confetti = new Geo().box(T(0, 0, 0, 0.2, 0.012, 0.13), WHITE).mesh();
+  Models.podium = buildPodium();
   for (const k in Models) if (Models[k] && Models[k].count) Models[k].name = k;
+}
+// 表彰台：雲の上に 3 つの台（まん中が 1い。前が +z、前から見て左（-x）が 2い・右（+x）が 3い）。台の前に 金・銀・銅の帯
+function buildPodium() {
+  const g = new Geo(0.04);
+  const cream = hex(0xfff3dc), side = hex(0xe8d8bc);
+  const bands = [hex(0xffd166), hex(0xd6dbe8), hex(0xe0a070)];
+  for (const [x, r, h] of [[0, 0, 1.55], [-3.1, 1, 1.05], [3.1, 2, 0.7]]) {
+    g.box(T(x, h / 2, 0, 2.9, h, 2.8), (p, n) => (n[1] > 0.5 ? cream : side));
+    g.box(T(x, h * 0.55, 1.41, 2.5, Math.min(0.42, h * 0.4), 0.04), bands[r]);
+    // 帯の上の ほし（1い だけ 3 つ、2い 2 つ、3い 1 つ）
+    for (let k = 0; k < 3 - r; k++) g.sphere(T(x + (k - (2 - r) / 2) * 0.45, h * 0.55, 1.45, 0.13, 0.13, 0.05), hex(0xfff8e0), 8, 4);
+  }
+  // 雲の土台
+  const cl = (p) => mixc(hex(0xdde8f5), COL.white, clamp(p[1] * 0.5 + 0.5, 0, 1));
+  for (const [x, z, s] of [[0, 0, 4.2], [-3.6, 0.4, 3], [3.6, -0.2, 3.2], [-1.5, -1.8, 3], [1.8, 1.6, 2.6], [5.5, 1, 2], [-5.6, -1, 2.1]]) {
+    g.sphere(T(x, -0.55, z, s, s * 0.36, s * 0.8), cl, 12, 7, { flat: true });
+  }
+  return g.mesh();
 }
 
 // 丸い影を地面に落とす（着地位置の目安）
@@ -4687,6 +4816,7 @@ function aiFill(k, dt) {
     I.steer = 0; I.brake = false; I.drift = false;
     return;
   }
+  Track.fixColliders(); // 飾りの当たる物も よける線にする（40_track.js）
   const i = k.ti;
   const sp = Math.max(0, k.spd);
   // 先の点をねらう（速いほど遠く）
@@ -5669,8 +5799,13 @@ function simulate(seconds) {
 
 // ===== 85_draw.js =====
 // カートを描く・見た目の動き（物理には影響しない。Math.random を使ってよいのはここと粒子だけ）
+// 見た目だけの値（トリックの回転・ばね・タイヤ跡など）は、カートの物（k）には入れず KV（WeakMap）に置く。
+//   → 通信対戦の Race.save/load（80_race.js）のスナップショットに入らず、巻き戻しでも消えたり二重になったりしない
+// 演出の「きっかけ」（着地・ミニターボ・トリック・加速板・スピン）は、物理のステップではなく 毎フレームの kartVisual で
+// 「前のフレームとくらべて変わったか」で見つける。巻き戻しの計算しなおし中（Race.replaying）には呼ばれない。
+// 念のため、同じ種類の演出は少しの間（cool）くり返さない
 const SPARK_COL = [[1, 1, 0.92], [0.45, 0.75, 1], [1, 0.62, 0.2]];
-const BOOST_COL = [1, 0.7, 0.3];
+const BOOST_COL = { 1: [0.45, 0.75, 1], 2: [1, 0.55, 0.18], dash: [1, 0.82, 0.3], trick: [0.6, 1, 0.75], item: [1, 0.7, 0.3] };
 const _vp = [0, 0, 0, 0];
 // 描く位置（1 ステップ前と今を Race.alpha で補う）
 function kartPos(k, out = _vp) {
@@ -5679,8 +5814,61 @@ function kartPos(k, out = _vp) {
   out[3] = k.oyaw + angDiff(k.oyaw, k.yaw) * a;
   return out;
 }
-// フレームごと：傾き・車輪・粒子
+
+// カートごとの 見た目だけの状態
+const KV = new WeakMap();
+function kvis(k) {
+  let v = KV.get(k);
+  if (!v) {
+    v = {
+      wasG: true, air: 0,                 // 前のフレームで地面にいたか・空にいる時間
+      trickT: -1, trickDir: 1, trickA: 0, // トリック（くるっと回る）
+      rollV: 0, pitchV: 0,                // 傾きの ばね（ゆれ）
+      boost0: 0, lv0: 0, burstT: 0, boostCol: BOOST_COL.item, // 加速の始まり
+      cool: {},                           // 演出ごとの くり返し止め
+      skidD: 0, sx: 0, sz: 0,             // タイヤ跡の間かく
+      spin0: false,
+    };
+    KV.set(k, v);
+  }
+  return v;
+}
+function vcool(v, name, t) {
+  const c = v.cool[name] || 0;
+  if (Game.time < c) return false;
+  v.cool[name] = Game.time + t;
+  return true;
+}
+
+// ---------- タイヤ跡（地面に うすく残る。古いものから上書きする輪のバッファ）----------
+const Skids = {
+  max: 640, n: 0, head: 0, now: 0,
+  x: new Float32Array(640), y: new Float32Array(640), z: new Float32Array(640), t: new Float32Array(640), a: new Float32Array(640),
+  life: 2.6,
+  add(x, y, z, a) {
+    const cap = Math.max(120, Math.round(this.max * Perf.q.fx));
+    const i = this.head;
+    this.x[i] = x; this.y[i] = y; this.z[i] = z; this.t[i] = this.now; this.a[i] = a;
+    this.head = (i + 1) % cap;
+    this.n = Math.min(this.n + 1, cap);
+  },
+  update(dt) { this.now += dt; },
+  clear() { this.n = 0; this.head = 0; },
+  draw() {
+    if (R.pass === 'shadow') return;
+    for (let i = 0; i < this.n; i++) {
+      const age = this.now - this.t[i];
+      if (age > this.life || age < 0) continue;
+      const f = 1 - age / this.life;
+      Sprites.add(this.x[i], this.y[i] + 0.03, this.z[i], 0.24, 3, 0.16, 0.15, 0.2, this.a[i] * f * f);
+    }
+  },
+};
+
+// フレームごと：傾き・車輪・粒子・演出のきっかけ
 function kartVisual(k, dt) {
+  if (dt <= 0) return;
+  const v = kvis(k);
   const G = k.gnd;
   const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
   let wantP = 0, wantR = 0;
@@ -5688,18 +5876,73 @@ function kartVisual(k, dt) {
     wantP = Math.atan2(G.nx * fx + G.nz * fz, G.ny);
     wantR = Math.atan2(G.nx * -fz + G.nz * fx, G.ny);
   } else wantP = clamp(-k.vy * 0.02, -0.25, 0.3);
-  // ドリフト中は外がわへ少し傾く
-  if (k.drift) wantR += -k.drift * 0.08;
-  else wantR += -k.st * clamp(Math.abs(k.spd) / 20, 0, 1) * 0.05;
-  k.pitch += (wantP - k.pitch) * Math.min(1, dt * 10);
-  k.roll3 += (wantR - k.roll3) * Math.min(1, dt * 10);
-  const wantVis = k.drift ? -k.drift * 0.42 : 0;
+  // ドリフト中は外がわへ傾く（しっかり）。ふつうはハンドルの向きの外へ少し
+  if (k.drift) wantR += -k.drift * (0.12 + 0.04 * k.driftLv);
+  else wantR += -k.st * clamp(Math.abs(k.spd) / 20, 0, 1) * 0.06;
+  // ばね：少し行きすぎてから もどる（カートの ゆれ）
+  const ddt = Math.min(dt, 1 / 30);
+  v.rollV += ((wantR - k.roll3) * 160 - v.rollV * 15) * ddt;
+  k.roll3 += v.rollV * ddt;
+  v.pitchV += ((wantP - k.pitch) * 120 - v.pitchV * 16) * ddt;
+  k.pitch += v.pitchV * ddt;
+  const wantVis = k.drift ? -k.drift * (0.42 + 0.06 * k.driftLv) : 0;
   k.visYaw += (wantVis - k.visYaw) * Math.min(1, dt * 8);
   k.wheelA += k.spd * dt / 0.38;
-  if (k.rescue) return;
-  // 粒子（画質が低いときは減らす）
+  if (k.rescue) { v.wasG = true; v.air = 0; v.trickT = -1; v.trickA = 0; v.boost0 = 0; return; }
   const fxK = Perf.q.fx;
   const rx = -fz, rz = fx;
+
+  // ---- 着地：土ぼこり（高い所からなら 輪も）。ゆれも少し ----
+  if (!k.grounded) v.air += dt;
+  if (k.grounded && !v.wasG) {
+    if (v.air > 0.3 && vcool(v, 'land', 0.25)) {
+      const n = Math.round(clamp(v.air * 7, 3, 9));
+      for (const sd of [-1, 1]) Fx.dust(k.x - fx * 0.8 + rx * sd * 0.8, k.y, k.z - fz * 0.8 + rz * sd * 0.8, n);
+      if (v.air > 0.65) Fx.ring(k.x, k.y, k.z);
+      v.pitchV -= clamp(v.air, 0, 1.2) * 2.5;
+    }
+    v.air = 0;
+  }
+  v.wasG = k.grounded;
+
+  // ---- トリック：ジャンプ台の空中でボタン → くるっと 1 回転（横まわり）----
+  if (k.trick && !k.grounded && v.trickT < 0 && vcool(v, 'trick', 0.6)) {
+    v.trickT = 0;
+    v.trickDir = k.st > 0.2 ? -1 : k.st < -0.2 ? 1 : (k.id % 2 ? 1 : -1);
+    Fx.burst(k.x, k.y + 1.0, k.z, [0.7, 1, 0.8], 8, 4);
+  }
+  if (v.trickT >= 0) {
+    v.trickT += dt * (k.grounded ? 2.5 : 1);
+    const u = clamp(v.trickT / 0.5, 0, 1);
+    v.trickA = v.trickDir * TAU * (1 - Math.pow(1 - u, 3));
+    if (u >= 1) { v.trickT = -1; v.trickA = 0; }
+  }
+
+  // ---- 加速の始まり（ミニターボ・加速板・トリック・どんぐり）：色をきめて、ぱっと光る ----
+  if (k.boostT > v.boost0 + 0.05 && vcool(v, 'boost', 0.15)) {
+    const src = v.lv0 > 0 && !k.drift ? v.lv0 : k.surf === SURF.DASH ? 'dash' : (k.boostK === 0.9 ? 'trick' : 'item');
+    v.boostCol = BOOST_COL[src];
+    v.burstT = 0.35;
+    const bx = k.x - fx * 1.4, bz = k.z - fz * 1.4;
+    Fx.add({ flash: true, x: bx, y: k.y + 0.5, z: bz, life: 0.2, max: 0.2, size: src === 2 ? 1.4 : 1.0, col: v.boostCol });
+    Fx.add({ ring: true, air: true, x: bx, y: k.y + 0.5, z: bz, life: 0.3, max: 0.3, size: 0.3, col: v.boostCol });
+    if (src === 'dash') {
+      // 加速板：地面に光の輪と、横へ流れる光のすじ
+      Fx.add({ ring: true, x: k.x, y: k.y, z: k.z, life: 0.4, max: 0.4, size: 0.8, col: [1, 0.85, 0.4] });
+      for (let i = 0; i < Fx.scaleN(8); i++) {
+        const sd = i % 2 ? 1 : -1, s = 6 + Math.random() * 5;
+        Fx.add({ x: k.x + rx * sd * (0.9 + Math.random() * 0.4), y: k.y + 0.2 + Math.random() * 0.6, z: k.z + rz * sd * (0.9 + Math.random() * 0.4), vx: -fx * s, vy: 0, vz: -fz * s, life: 0.3, max: 0.3, size: 0.1, col: [1, 0.9, 0.5], grav: 0, alpha: 1, emit: 1, drag: 0 });
+      }
+    }
+  }
+  v.boost0 = Math.max(0, k.boostT);
+  v.lv0 = k.drift ? k.driftLv : 0;
+  if (v.burstT > 0) v.burstT -= dt;
+
+  // ---- スピン：けむり ----
+  if (k.spinT > 0 && Math.random() < dt * 14 * fxK) Fx.dust(k.x, k.y + 0.3, k.z, 1);
+
+  // ---- ドリフト：火花・タイヤ跡 ----
   if (k.drift && k.grounded) {
     k.sparkT += dt * 40 * fxK;
     const c = SPARK_COL[k.driftLv];
@@ -5712,11 +5955,42 @@ function kartVisual(k, dt) {
       }
     }
   }
-  if (k.boostT > 0 && Math.random() < 0.9 * fxK) {
-    for (const sd of [-1, 1]) Fx.flame(k.x - fx * 1.4 + rx * sd * 0.3, k.y + 0.45, k.z - fz * 1.4 + rz * sd * 0.3, -fx * 5, -fz * 5, k.boostK < 1 ? [0.45, 0.75, 1] : BOOST_COL);
+  // タイヤ跡：ドリフト中と、速いときの急ブレーキで、うしろの車輪の下に点を置いていく（0.3 m ごと）
+  const skid = k.grounded && k.surf !== SURF.GRASS && k.surf !== SURF.SAND && (k.drift || (k.inp.brake && k.spd > 8) || Math.abs(k.ix) + Math.abs(k.iz) > 4);
+  if (skid) {
+    v.skidD += Math.hypot(k.x - v.sx, k.z - v.sz);
+    if (v.skidD > 0.3) {
+      v.skidD = 0;
+      const yaw = k.yaw + k.visYaw, wx = Math.sin(yaw), wz = Math.cos(yaw);
+      for (const sd of [-1, 1]) Skids.add(k.x - wx * 0.82 - wz * sd * 0.8, k.y, k.z - wz * 0.82 + wx * sd * 0.8, k.drift ? 0.42 : 0.3);
+    }
+  } else v.skidD = 0.3;
+  v.sx = k.x; v.sz = k.z;
+
+  // ---- 加速のほのお（色は 加速の始まりで決めた色）----
+  if (k.boostT > 0 && Math.random() < (0.9 + (v.burstT > 0 ? 1 : 0)) * fxK) {
+    for (const sd of [-1, 1]) Fx.flame(k.x - fx * 1.4 + rx * sd * 0.3, k.y + 0.45, k.z - fz * 1.4 + rz * sd * 0.3, -fx * 5, -fz * 5, v.boostCol);
   }
   if (k.grounded && (k.surf === SURF.GRASS || k.surf === SURF.SAND) && Math.abs(k.spd) > 5 && Math.random() < dt * 20 * fxK) {
     Fx.dust(k.x - fx * 1.0 + rx * (Math.random() - 0.5) * 1.6, k.y, k.z - fz * 1.0 + rz * (Math.random() - 0.5) * 1.6, 1);
+  }
+}
+
+// カートの体を描く（ゴースト・表彰台からも使う）
+// m: 置く行列。opt: tint（色）/ alpha（半透明）/ steer（前輪の向き）/ wheelA（車輪の回転）/ lean（運転する人の傾き）
+function drawKartModel(ch, m, tint = WHITE, alpha = 1, steer = 0, wheelA = 0, lean = 0, body = null) {
+  const em = alpha < 1 ? 0.35 : 0;
+  drawMesh(ch.kart, body || m, tint, em, alpha);
+  const d = Mt(body || m);
+  if (lean) { M4.translate(d, 0, 0.6, -0.2); M4.rotZ(d, lean); M4.translate(d, 0, -0.6, 0.2); }
+  drawMesh(ch.driver, d, tint, em, alpha);
+  for (const [x, r, z, front] of KART_WHEELS) {
+    const w = Mt(m);
+    M4.translate(w, x, r, z);
+    if (front && steer) M4.rotY(w, -steer * 0.45);
+    if (wheelA) M4.rotX(w, wheelA);
+    M4.scale(w, r, r, r);
+    drawMesh(Models.wheel, w, tint, em, alpha);
   }
 }
 
@@ -5727,32 +6001,26 @@ function drawKart(k, t) {
   const shadowPass = R.pass === 'shadow';
   // バリアで光る・当たった直後は点める
   if (k.hitCool > 0 && k.spinT <= 0 && Math.floor(t * 16) % 2 === 0 && !shadowPass) return;
+  const v = kvis(k);
   const yaw = p[3] + k.visYaw + (k.spinT > 0 ? k.spinA : 0);
   const sq = k.squash;
   const m = Tt(p[0], p[1], p[2]);
   M4.rotY(m, yaw);
   if (k.pitch) M4.rotX(m, k.pitch);
   if (k.roll3) M4.rotZ(m, k.roll3);
-  const bob = k.grounded ? Math.sin(t * 30 + k.id) * 0.012 * clamp(Math.abs(k.spd) / 10, 0, 1) : 0;
+  // トリック：体のまん中（高さ 0.55）を軸に、横へ くるっと
+  if (v.trickA) { M4.translate(m, 0, 0.55, 0); M4.rotZ(m, v.trickA); M4.translate(m, 0, -0.55, 0); }
+  // 走っているときの細かいゆれ（速いほど）と、止まってアクセルのときのエンジンのふるえ
+  const sp = Math.abs(k.spd);
+  let bob = 0;
+  if (k.grounded) {
+    bob = Math.sin(t * 30 + k.id) * 0.014 * clamp(sp / 10, 0, 1) + Math.sin(t * 13.7 + k.id * 2) * 0.008 * clamp(sp / 20, 0, 1);
+    if (sp < 1.5 && k.inp.accel > 0) bob += Math.sin(t * 70 + k.id) * 0.01;
+  }
   const body = Mt(m);
   M4.translate(body, 0, bob, 0);
   M4.scale(body, 1 / Math.sqrt(sq), sq, 1 / Math.sqrt(sq));
-  drawMesh(ch.kart, body, k.spinT > 0 ? KART_TINT_SPIN : WHITE);
-  // 運転する人：曲がる向きへ少し体を傾ける
-  const d = Mt(body);
-  M4.translate(d, 0, 0.6, -0.2);
-  M4.rotZ(d, k.st * 0.12 + (k.drift ? k.drift * 0.1 : 0));
-  M4.translate(d, 0, -0.6, 0.2);
-  drawMesh(ch.driver, d);
-  // 車輪
-  for (const [x, r, z, front] of KART_WHEELS) {
-    const w = Mt(m);
-    M4.translate(w, x, r, z);
-    if (front) M4.rotY(w, -k.st * 0.45);
-    M4.rotX(w, k.wheelA);
-    M4.scale(w, r, r, r);
-    drawMesh(Models.wheel, w);
-  }
+  drawKartModel(ch, m, k.spinT > 0 ? KART_TINT_SPIN : WHITE, 1, k.st, k.wheelA, k.st * 0.12 + (k.drift ? k.drift * 0.1 : 0), body);
 }
 
 // 運び役（ふうせんどり）
@@ -5764,9 +6032,10 @@ function drawRescue(k, t) {
   drawMesh(Models.bird, Tt(p[0], p[1] + 1.4, p[2], 1, 1, 1, p[3], 0, sw));
 }
 
-// 半透明の物（バリアの泡など）
+// 半透明の物（バリアの泡・光など）
 function drawKartFx(k, t) {
   const p = kartPos(k);
+  const v = kvis(k);
   if (!k.rescue || k.rescue.t > 0.9) drawShadow(p[0], p[1], p[2], 1.3, 0.35);
   if (k.starT > 0) {
     const blink = k.starT < 1.2 && Math.floor(t * 10) % 2 === 0;
@@ -5777,17 +6046,259 @@ function drawKartFx(k, t) {
       Sprites.add(p[0], p[1] + 0.9, p[2], 2.6, 1, c[0], c[1], c[2], 0.25);
     }
   }
-  // ドリフトの火花の光
+  const fx = Math.sin(p[3]), fz = Math.cos(p[3]);
+  // ドリフトの火花の光（段階が上がるほど大きく）
   if (k.drift && k.driftLv > 0 && k.grounded) {
     const c = SPARK_COL[k.driftLv];
-    const fx = Math.sin(p[3]), fz = Math.cos(p[3]);
-    for (const sd of [-1, 1]) Sprites.add(p[0] - fx * 0.9 - fz * sd * 0.8, p[1] + 0.25, p[2] - fz * 0.9 + fx * sd * 0.8, 0.9 + Math.random() * 0.3, 1, c[0], c[1], c[2], 0.7);
+    const s0 = k.driftLv === 2 ? 1.15 : 0.9;
+    for (const sd of [-1, 1]) Sprites.add(p[0] - fx * 0.9 - fz * sd * 0.8, p[1] + 0.25, p[2] - fz * 0.9 + fx * sd * 0.8, s0 + Math.random() * 0.3, 1, c[0], c[1], c[2], 0.7);
   }
-  // 運んでいる途中の風船の光
+  // 加速のほのお：2本のマフラーから、うしろへ のびる光（始まりは大きく）
   if (k.boostT > 0) {
-    const fx = Math.sin(p[3]), fz = Math.cos(p[3]);
-    Sprites.add(p[0] - fx * 1.5, p[1] + 0.5, p[2] - fz * 1.5, 1.2, 1, 1, 0.7, 0.35, 0.5);
+    const c = v.boostCol, burst = v.burstT > 0 ? v.burstT / 0.35 : 0;
+    const len = 0.7 + Math.min(1, k.boostT) * 0.5 + burst * 0.8;
+    for (const sd of [-1, 1]) {
+      const bx = p[0] - fx * 1.3 + fz * sd * 0.3, bz = p[2] - fz * 1.3 - fx * sd * 0.3;
+      for (let j = 0; j < 3; j++) {
+        const d = j * 0.35 * len, s = (0.42 - j * 0.1) * (1 + burst * 0.4) * (0.85 + Math.random() * 0.3);
+        Sprites.add(bx - fx * d, p[1] + 0.45, bz - fz * d, s, 1, c[0], c[1], c[2], 0.55 - j * 0.14);
+      }
+      Sprites.add(bx, p[1] + 0.45, bz, 0.18, 1, 1, 1, 1, 0.6); // まん中の白い芯
+    }
   }
+  // スピン：頭の上を まわる星
+  if (k.spinT > 0) {
+    for (let j = 0; j < 3; j++) {
+      const a = t * 7 + j * TAU / 3;
+      Sprites.add(p[0] + Math.cos(a) * 0.6, p[1] + 1.75 + Math.sin(a * 2) * 0.08, p[2] + Math.sin(a) * 0.6, 0.35, 2, 1, 0.92, 0.45, 0.95, a);
+    }
+  }
+  // トリック中：きらきらの尾
+  if (v.trickT >= 0) Sprites.add(p[0], p[1] + 0.6, p[2], 1.4, 1, 0.7, 1, 0.8, 0.35);
+}
+
+// ---------- 加速板の光：板の上を 光が前へ流れる ----------
+function drawDashGlow(t) {
+  if (!Track.dashes.length) return;
+  const e = R.cam;
+  for (const d of Track.dashes) {
+    const c = Track.pointAt(d.i, d.d);
+    const dx = c[0] - e[0], dz = c[2] - e[2];
+    if (dx * dx + dz * dz > 110 * 110) continue;
+    const n = Math.max(2, Math.round(d.len / 2));
+    for (let j = 0; j < n; j++) {
+      const u = (t * 1.4 + j / n) % 1;
+      const p = Track.pointAt(Track.wrap(d.i + Math.round((u * d.len) / Track.step)), d.d);
+      Sprites.add(p[0], p[1] + 0.07, p[2], d.hw * 0.95, 5, 1, 0.68, 0.22, 0.6 * Math.sin(u * Math.PI));
+    }
+  }
+}
+
+// ---------- 紙ふぶき（ゴール・表彰台）。小さな板を ひらひら落とす（色ごとに まとめ描き）----------
+const CONFETTI_COL = [hex(0xff7593), hex(0xffd166), hex(0x8fd3ff), hex(0x9ee07a), hex(0xd4a6ff)];
+const Confetti = {
+  list: [], max: 260,
+  // (x, y, z) のまわりから n 枚。上へ はじけてから落ちる
+  burst(x, y, z, n, spread = 3) {
+    const cap = Math.round(this.max * Math.max(0.4, Perf.q.fx));
+    n = Math.max(12, Math.round(n * Math.max(0.4, Perf.q.fx)));
+    for (let i = 0; i < n && this.list.length < cap; i++) {
+      const a = Math.random() * TAU, s = 1 + Math.random() * spread;
+      this.list.push({
+        x: x + Math.cos(a) * 0.5, y, z: z + Math.sin(a) * 0.5, vx: Math.cos(a) * s, vy: 4 + Math.random() * 5, vz: Math.sin(a) * s,
+        rx: Math.random() * TAU, ry: Math.random() * TAU, wr: 4 + Math.random() * 8, ph: Math.random() * TAU, c: i % CONFETTI_COL.length, life: 3.5 + Math.random() * 1.5,
+      });
+    }
+  },
+  update(dt) {
+    const L = this.list;
+    let j = 0;
+    for (let i = 0; i < L.length; i++) {
+      const p = L[i];
+      p.life -= dt;
+      if (p.life <= 0) continue;
+      L[j++] = p;
+      // 落ちる速さは ゆっくり（空気でふわふわ）、横に ゆらゆら
+      p.vy = Math.max(p.vy - 9 * dt, -2.2);
+      const k = Math.exp(-1.6 * dt); p.vx *= k; p.vz *= k;
+      p.ph += dt * 3;
+      p.x += (p.vx + Math.sin(p.ph) * 0.8) * dt; p.y += p.vy * dt; p.z += (p.vz + Math.cos(p.ph * 0.8) * 0.8) * dt;
+      p.rx += p.wr * dt; p.ry += p.wr * 0.7 * dt;
+    }
+    L.length = j;
+  },
+  clear() { this.list.length = 0; },
+  draw() {
+    if (!this.list.length || R.pass === 'shadow' || !Models.confetti) return;
+    for (let c = 0; c < CONFETTI_COL.length; c++) {
+      for (const p of this.list) {
+        if (p.c !== c) continue;
+        drawMesh(Models.confetti, Tt(p.x, p.y, p.z, 1, 1, 1, p.ry, p.rx, 0), CONFETTI_COL[c], 0.45);
+      }
+    }
+  },
+};
+
+// ---------- 表彰台（結果画面）：雲の上の台に、上位 3 人のカートが並ぶ ----------
+// 置き場所：スタートの少しうしろの、高い空（まわりに何もない）
+function podiumPos() {
+  const i = Track.wrap(Math.round(-40 / Track.step));
+  const p = Track.pointAt(i, 0);
+  return [p[0], p[1] + 34, p[2], Track.yaw[i]];
+}
+// 台の上の 3 人の位置（前から見て 左から 2い・1い・3い）
+const PODIUM_SLOT = [[0, 0, 1.55], [-3.1, 1, 1.05], [3.1, 2, 0.7]]; // [x, 順位-1, 台の高さ]（前から見ると -x が左）
+function podiumSpot(rankIdx) {
+  const P = podiumPos(), s = PODIUM_SLOT.find((q) => q[1] === rankIdx);
+  const yaw = P[3] + Math.PI; // 台の前（カメラがわ）を向く
+  const rxv = Math.cos(yaw), rzv = -Math.sin(yaw);
+  return [P[0] + rxv * s[0], P[1] + s[2], P[2] + rzv * s[0], yaw];
+}
+// chars: 上位 3 人のキャラの番号（1い, 2い, 3い）
+function drawPodium(chars, t, since) {
+  const P = podiumPos();
+  drawMesh(Models.podium, Tt(P[0], P[1], P[2], 1, 1, 1, P[3] + Math.PI));
+  chars.forEach((cid, r) => {
+    if (cid === undefined || cid < 0) return;
+    const s = podiumSpot(r);
+    // 3い → 2い → 1い の順に 上から落ちてきて のる
+    const t0 = 0.3 + (2 - r) * 0.35, u = clamp((since - t0) / 0.45, 0, 1);
+    if (u <= 0) return;
+    const drop = (1 - u) * (1 - u) * 6;
+    const hop = r === 0 && u >= 1 ? Math.abs(Math.sin((since - t0) * 4.5)) * 0.35 : 0;
+    // カメラの方を向く（1い は 少し左右に ゆれる）
+    const face = Math.atan2(R.cam[0] - s[0], R.cam[2] - s[2]) + (r === 0 ? Math.sin(t * 1.3) * 0.2 : 0);
+    const m = Tt(s[0], s[1] + drop + hop, s[2], 0.95, 0.95, 0.95, face);
+    drawKartModel(CHARS[cid], m, WHITE, 1, 0, 0, r === 0 ? Math.sin(t * 5) * 0.12 : 0);
+  });
+}
+
+// ---------- ゴースト（タイムアタックの自己ベスト。87_ghost.js が位置を出す）----------
+const GHOST_TINT = [0.75, 0.9, 1.15];
+function drawGhostKart(g, t) {
+  if (!g || R.pass === 'shadow') return;
+  const m = Tt(g.x, g.y, g.z);
+  M4.rotY(m, g.yaw + g.vis);
+  if (g.roll) M4.rotZ(m, g.roll);
+  drawKartModel(CHARS[g.ch] || CHARS[0], m, GHOST_TINT, g.a, 0, t * g.spd / 0.38, 0);
+}
+
+// ===== 87_ghost.js =====
+// タイムアタックのゴースト：自己ベストの走りを記録して保存し、半透明のカートとして いっしょに走らせる（コースごと）
+//
+// 記録：レースが始まってから 4 ステップ（1/15 秒）ごとに、自分のカートの位置と向きを 1 つ書く。
+//   1 つ = Int16 × 5（x, y, z を 1/20 m 単位・向きを 1/2000 ラジアン単位・しるし）= 10 バイト
+//   しるし：1〜2 ビット目 ドリフトの向き（0 なし / 1 左 / 2 右）、3 ビット目 地面にいる
+//   3 分の走りで 2700 個 = 27KB。base64 にして kart-save の ghost[コース番号] に入れる（4 コースで 150KB ほど）
+//   座標が ±1600 m をこえるコースや、10 分より長い走りは 保存しない
+// 再生：Race.raceT（描くときは Race.alpha で補う）の時刻の位置を、前後の 2 つから まぜて出す
+// 物理には さわらない（ぶつからない・順位に入らない）。記録は Race.fixedStep のあとで行う（ここでつつむ。80_race.js は変えない）
+const GHOST_EVERY = 4;           // 何ステップごとに記録するか
+const GHOST_MAX = 15 * 60 * 10;  // 記録の上限（10 分）
+const Ghost = {
+  rec: null,       // 記録中の Int16Array（GHOST_MAX × 5）
+  recN: 0,
+  play: null,      // 再生する { d: Int16Array, n, t, ch }
+  cur: null,       // いまのゴーストの位置（描く用）
+  // タイムアタックを始めるとき（90_game.js の startRace）
+  start(courseId) {
+    this.rec = Race.mode === 'ta' && !Race.net ? (this.rec || new Int16Array(GHOST_MAX * 5)) : null;
+    this.recN = 0;
+    this.play = Race.mode === 'ta' ? this.load(courseId) : null;
+    this.cur = null;
+  },
+  stop() { this.rec = null; this.play = null; this.cur = null; },
+  // 1 ステップごと（Race.fixedStep のあと）
+  onStep() {
+    const P = Race.player;
+    if (!this.rec || !P || Race.mode !== 'ta' || Race.replaying) return;
+    if (Race.state !== 'race' && Race.state !== 'finish') return;
+    if (P.finished && this.recN > 0 && this.finN !== undefined) return;
+    const n = Math.round(Race.raceT / Race.STEP);
+    if (n % GHOST_EVERY !== 0) return;
+    const idx = n / GHOST_EVERY;
+    if (idx !== this.recN || idx >= GHOST_MAX) return;
+    const d = this.rec, o = idx * 5;
+    const q = (v) => clamp(Math.round(v * 20), -32767, 32767);
+    d[o] = q(P.x); d[o + 1] = q(P.y); d[o + 2] = q(P.z);
+    d[o + 3] = Math.round(angDiff(0, P.yaw) * 2000);
+    d[o + 4] = (P.drift < 0 ? 1 : P.drift > 0 ? 2 : 0) | (P.grounded ? 4 : 0);
+    this.recN++;
+    // ゴールした所までで おしまい（ゴールの ステップの位置まで入れる）
+    if (P.finished) this.finN = this.recN;
+  },
+  // ゴールして自己ベストを更新したとき（90_game.js の saveRecords）
+  store(courseId, total) {
+    const n = this.finN || this.recN;
+    this.finN = undefined;
+    if (!this.rec || n < 2) return false;
+    const d = this.rec.subarray(0, n * 5);
+    // 座標が はみ出した（そのまま入らない）ときは保存しない
+    for (let i = 0; i < d.length; i++) if (d[i] === 32767 || d[i] === -32767) return false;
+    const u8 = new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+    let bin = '';
+    for (let i = 0; i < u8.length; i += 8192) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+    if (!Save.data.ghost) Save.data.ghost = {};
+    Save.data.ghost[courseId] = { v: 1, t: total, ch: Race.player.charId, every: GHOST_EVERY, n, d: btoa(bin) };
+    return true;
+  },
+  load(courseId) {
+    const g = Save.data.ghost && Save.data.ghost[courseId];
+    if (!g || g.v !== 1 || typeof g.d !== 'string') return null;
+    try {
+      const bin = atob(g.d);
+      const u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      const d = new Int16Array(u8.buffer, 0, Math.floor(u8.length / 2));
+      const n = Math.min(g.n, Math.floor(d.length / 5));
+      if (n < 2) return null;
+      return { d, n, t: g.t, ch: g.ch | 0, dt: (g.every || GHOST_EVERY) * Race.STEP };
+    } catch (e) { return null; }
+  },
+  // 時刻 t（GO からの秒）のゴーストの位置（フレームごと）
+  update() {
+    const G = this.play;
+    this.cur = null;
+    if (!G || Race.mode !== 'ta' || Race.state === 'idle') return;
+    // 描くカートと同じ時刻（1 ステップ前と今の間）にそろえる
+    const t = Race.state === 'ready' || Race.state === 'countdown' ? 0 : Math.max(0, Race.raceT - Race.STEP * (1 - Race.alpha));
+    const f = t / G.dt;
+    let i = Math.floor(f), u = f - i;
+    let a = 0.45;
+    if (i >= G.n - 1) { i = G.n - 2; u = 1; a = 0.45 * clamp(1 - (t - G.t) / 1.5, 0, 1); } // ゴールのあとは うすく消える
+    if (a <= 0.01) return;
+    const d = G.d, o = i * 5, o2 = o + 5;
+    const y0 = d[o + 3] / 2000, y1 = d[o2 + 3] / 2000;
+    const fl = d[o2 + 4], dr = (fl & 3) === 1 ? -1 : (fl & 3) === 2 ? 1 : 0;
+    const vis = (this.vis || 0) + ((dr ? -dr * 0.42 : 0) - (this.vis || 0)) * 0.15;
+    this.vis = vis;
+    const dx = (d[o2] - d[o]) / 20, dz = (d[o2 + 2] - d[o + 2]) / 20;
+    this.cur = {
+      x: lerp(d[o], d[o2], u) / 20, y: lerp(d[o + 1], d[o2 + 1], u) / 20, z: lerp(d[o + 2], d[o2 + 2], u) / 20,
+      yaw: y0 + angDiff(y0, y1) * u, vis, roll: dr ? -dr * 0.1 : 0,
+      spd: Math.hypot(dx, dz) / G.dt, ch: G.ch, a,
+    };
+  },
+  // 自分とゴーストの差（秒）：自分がいる場所を ゴーストが通った時刻 と くらべる（+ はゴーストより遅い）
+  // 同じ周の近くだけ（コースの長さ方向の近い点をさがす）
+  gapAt(P) {
+    const G = this.play;
+    if (!G || !P) return null;
+    const t = Race.raceT, d = G.d;
+    let best = -1, bd = 25 * 25;
+    const i0 = Math.max(0, Math.floor(t / G.dt) - 75), i1 = Math.min(G.n - 1, Math.floor(t / G.dt) + 75);
+    for (let i = i0; i <= i1; i++) {
+      const dx = d[i * 5] / 20 - P.x, dz = d[i * 5 + 2] / 20 - P.z, dy = d[i * 5 + 1] / 20 - P.y;
+      const q = dx * dx + dz * dz + dy * dy * 4;
+      if (q < bd) { bd = q; best = i; }
+    }
+    return best < 0 ? null : t - best * G.dt;
+  },
+};
+// Race.fixedStep のあとに 記録する
+{
+  const fs = Race.fixedStep;
+  Race.fixedStep = function (dt) { fs.call(this, dt); if (Ghost.rec) Ghost.onStep(); };
 }
 
 // ===== 88_net.js =====
@@ -6403,6 +6914,8 @@ const NET_INTRO = 2.6;
 
 // ---------------- 画面（コードのやりとり・へや）----------------
 // 文字を打つ欄が要るので、ここだけ HTML で作る（キャンバスの上にかぶせる）
+// 入力欄（textarea）の背景は わざと少しだけ透かす（.98）。まっ白（不透明）でスクロールする欄だと、ブラウザが
+// 「うしろは見えない」と考えて 3D のキャンバスの一部を描かなくなり、その場所がずれて 欄の下に濃い青の四角が出ていた
 const NetUI = {
   el: null, screen: '', busy: false, statusText: '',
   css: `
@@ -6418,8 +6931,8 @@ font-family:"Hiragino Maru Gothic ProN","Hiragino Kaku Gothic ProN","BIZ UDPGoth
 #net .col{flex:1;min-width:0;background:rgba(30,50,100,.6);border:2px solid rgba(255,255,255,.6);border-radius:16px;padding:8px 10px}
 #net .step{font-size:16px;margin:0 0 6px;line-height:1.3}
 #net .num{display:inline-block;background:#ffd166;color:#22305a;border-radius:50%;width:24px;height:24px;text-align:center;line-height:24px;margin-right:6px}
-#net textarea{display:block;width:100%;height:78px;font:16px/1.2 ui-monospace,Menlo,monospace;border-radius:10px;border:2px solid #fff;padding:5px 7px;resize:none;color:#22305a;background:#fff;word-break:break-all;-webkit-user-select:text;user-select:text}
-#net textarea[readonly]{background:#fff8e0}
+#net textarea{display:block;width:100%;height:78px;font:16px/1.2 ui-monospace,Menlo,monospace;border-radius:10px;border:2px solid #fff;padding:5px 7px;resize:none;color:#22305a;background:rgba(255,255,255,.98);word-break:break-all;-webkit-user-select:text;user-select:text}
+#net textarea[readonly]{background:rgba(255,248,224,.98)}
 #net button{font:inherit;font-size:16px;border:2px solid #fff;border-radius:22px;padding:6px 14px;min-height:42px;margin:6px 6px 0 0;background:rgba(30,50,100,.75);color:#fff;cursor:pointer}
 #net button.main,#net button.on{background:#ffd166;color:#22305a}
 #net button:disabled{opacity:.4}
@@ -6705,6 +7218,7 @@ function showMsg(text, dur = 1.6, col = '#fff') { Game.msg.push({ text, t: 0, du
 
 // ---------------- タイトルの背景：CPU だけのレース ----------------
 function startDemo() {
+  Ghost.stop(); Confetti.clear();
   const chars = [0, 1, 2, 3, 4, 5, 6, 7];
   Race.setup({ mode: 'demo', cls: 1, course: Game.course, chars, seed: 12345 + Math.floor(Math.random() * 1000) });
   Race.startNow();
@@ -6718,7 +7232,10 @@ function startRace() {
   const chars = [Game.char];
   for (let c = 0; c < CHARS.length; c++) if (c !== Game.char) chars.push(c);
   Race.setup({ mode: Game.mode, cls: Game.mode === 'ta' ? 2 : Game.cls, course: Game.course, chars, playerIndex: 0 });
-  Game.newRecord = null;
+  Game.newRecord = null; Game.ghostSaved = false;
+  Ghost.start(Game.course);
+  Confetti.clear(); Skids.clear();
+  resetRaceHud();
   setState('intro');
   Music.setStyle({ bpm: 150, key: 0 });
   if (COURSE_BGM[Game.course]) BgmTrack.play(COURSE_BGM[Game.course]); else BgmTrack.stop();
@@ -6871,14 +7388,22 @@ function update(dt) {
   } else if (S === 'intro') {
     // 通信対戦：まわりこみも レースの時間（cdT）で決まる。とばせない
     if (Race.net) { if (Race.state !== 'countdown' || Race.cdT <= 3) setState('race'); return; }
-    if ((Input.okP || Input.tapP || Input.driftP) && Game.stT > 0.3) Game.stT = 9;
-    if (Game.stT > 2.6) { setState('race'); Race.startCountdown(); }
+    // コース紹介（カメラがコースを飛ぶ。55_camera.js）。タップ・決定で とばせる
+    if ((Input.okP || Input.tapP || Input.driftP) && Game.stT > 0.3) Game.stT = 99;
+    if (Game.stT > introLen()) { setState('race'); Race.startCountdown(); }
   } else if (S === 'race') {
     if (Input.pauseP) { setState('pause'); Sound.play('pause'); return; }
     for (const e of Race.events) {
       if (e.kind === 'lap') showMsg('ラップ ' + Race.player.lap + ' / ' + Race.laps, 1.6);
       if (e.kind === 'final') showMsg('ファイナルラップ！', 2.2, '#ffd166');
-      if (e.kind === 'goal') { showMsg('ゴール！', 3, '#ffd166'); if (!Race.net) saveRecords(); }
+      if (e.kind === 'lap' || e.kind === 'final' || e.kind === 'goal') lapDone();
+      if (e.kind === 'goal') {
+        showMsg('ゴール！', 3, '#ffd166');
+        if (!Race.net) saveRecords();
+        // 紙ふぶき：自分の まえの上から（速いほど 先に。走りながら くぐる）
+        const P = Race.player;
+        if (P) { const fx = Math.sin(P.yaw), fz = Math.cos(P.yaw), d = 8 + Math.max(0, P.spd) * 0.6; Confetti.burst(P.x + fx * d, P.y + 4, P.z + fz * d, 100, 4); }
+      }
     }
     Race.events.length = 0;
     if (Race.state === 'race' && Race.raceT < 0.05 && Race.player && Race.player.startDash === 1) { showMsg('スタートダッシュ！', 1.4, '#8fd3ff'); Race.player.startDash = 2; }
@@ -6942,12 +7467,20 @@ function saveRecords() {
   if (Race.mode === 'ta') {
     const total = P.finishT, lap = Math.min(...P.lapTimes);
     const rec = [];
+    // 自己ベストを更新したら、その走りをゴーストとして保存する（87_ghost.js）。
+    // ゴーストが まだないとき（この機能より前の記録だけあるとき）は、ベストより遅くても 保存しておく
+    const gh = Save.data.ghost && Save.data.ghost[Game.course];
+    if (!sc.taTotal || total < sc.taTotal || !gh || total < gh.t) Game.ghostSaved = Ghost.store(Game.course, total);
     if (!sc.taTotal || total < sc.taTotal) { sc.taTotal = total; rec.push('total'); }
     if (!sc.taLap || lap < sc.taLap) { sc.taLap = lap; rec.push('lap'); }
     Game.newRecord = rec.length ? rec : null;
   } else {
     const b = sc.gp[Race.cls.id];
     if (!b || P.rank < b) { sc.gp[Race.cls.id] = P.rank; Game.newRecord = ['rank']; }
+    // クラスごとのベストラップ（ラップの差の表示に使う）
+    if (!sc.lap) sc.lap = {};
+    const lap = Math.min(...P.lapTimes);
+    if (!sc.lap[Race.cls.id] || lap < sc.lap[Race.cls.id]) sc.lap[Race.cls.id] = lap;
   }
   Save.write();
 }
@@ -6963,8 +7496,11 @@ function updateCamera(dt) {
     camLook(p[0] + Math.sin(p[3] + a) * 5.2, p[1] + 1.9, p[2] + Math.cos(p[3] + a) * 5.2, p[0], p[1] + 0.7, p[2], 0.75);
     return;
   }
+  if (S === 'intro' && K && !Race.net) { camIntro(Game.stT, K); return; }
+  const pod = podiumChars();
+  if (pod) { const r = resultsLayout(hudW || window.innerWidth, hudH || window.innerHeight).pod; camPodium(podiumPos(), r, hudW || window.innerWidth, hudH || window.innerHeight, Game.time); return; }
   if (S === 'intro' && K) {
-    // スタート前：カートのまわりを回りこんで うしろへ
+    // 通信対戦のスタート前：カートのまわりを回りこんで うしろへ（時間は レースの時計で決まる）
     const u = smooth(clamp(Game.stT / 2.4, 0, 1));
     const p = kartPos(K);
     const ang = p[3] + Math.PI * (1 - u) * 1.2 + Math.PI * 0.0;
@@ -7009,6 +7545,17 @@ function drawWorld() {
     drawKart(k, t);
     drawRescue(k, t);
   }
+  // 結果：表彰台（上位 3 人）
+  const pod = podiumChars();
+  if (pod) drawPodium(pod, t, Game.stT);
+  Confetti.draw();
+}
+// 表彰台に のせるキャラ（1い, 2い, 3い）。結果画面（タイムアタックのぞく）とカップの最終けっかのときだけ
+function podiumChars() {
+  const S = Game.state;
+  if (S === 'results' && Race.mode !== 'ta' && Race.player) return Race.karts.slice().sort((a, b) => a.rank - b.rank).slice(0, 3).map((k) => k.charId);
+  if (S === 'cupEnd' && Game.cup) return cupStanding().slice(0, 3);
+  return null;
 }
 function render() {
   if (!R.ok) return;
@@ -7016,7 +7563,13 @@ function render() {
   drawWorld();
   setBlend(true);
   const S = Game.state, t = Game.time;
-  if (!(S === 'chars' || S === 'class' || S === 'course')) for (const k of Race.karts) drawKartFx(k, t);
+  if (!(S === 'chars' || S === 'class' || S === 'course')) {
+    Skids.draw();
+    drawDashGlow(t);
+    for (const k of Race.karts) drawKartFx(k, t);
+    // ゴースト（半透明なので ここで描く）
+    if (Ghost.cur) { drawGhostKart(Ghost.cur, t); flushDraws(); }
+  }
   drawItemGlows(t);
   Fx.draw();
   setBlend(false);
@@ -7209,8 +7762,11 @@ function drawHud() {
     panel(W / 2 - 170, H * 0.18, 340, 64, 20, 'rgba(255,255,255,.9)', '#ffd166');
     txt(Course.def.name, W / 2, H * 0.18 + 24, fs * 1.2, '#22305a', 'center', null);
     txt(Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
+    if (!Race.net && Game.stT > 0.6 && Game.stT < introLen() - 1.2) txt(Input.touchMode || Input.hasTouch ? 'タップで とばす' : 'Enter で とばす', W / 2, H * 0.18 + 76, fs * 0.6, '#fff', 'center');
     hud.globalAlpha = 1;
-    drawRaceHud(W, H, fs, small, true);
+    // コースを飛んでいる間は 走るための表示を出さない（まわりこみから 出す）
+    const hk = Race.net ? 1 : clamp((Game.stT - INTRO.wide - INTRO.fly) * 3, 0, 1);
+    if (hk > 0) { hud.globalAlpha = hk; drawRaceHud(W, H, fs, small, true); hud.globalAlpha = 1; }
   } else if (S === 'race' || S === 'pause') {
     drawRaceHud(W, H, fs, small, false);
     if (S === 'pause') {
@@ -7370,29 +7926,50 @@ function drawCourseShape(def, x, y, size) {
   hud.fillStyle = '#ffd166'; hud.beginPath(); hud.arc(s0[0], s0[1], 4.5, 0, TAU); hud.fill();
 }
 
-// カップの最終けっか
+// カップの最終けっか（表は左、表彰台は右。結果画面と同じ並べ方）
 function drawCupEnd(W, H, fs, small) {
-  const S = Input.safe;
-  hud.fillStyle = 'rgba(20,30,60,.45)'; hud.fillRect(0, 0, W, H);
-  txt(CUP.name + '　けっか', W / 2, S.t + 26, fs * 1.3, '#ffd166', 'center');
+  hud.fillStyle = 'rgba(20,30,60,.35)'; hud.fillRect(0, 0, W, H);
+  const Lo = resultsLayout(W, H, fs, small);
+  const { x0, pw, rh, y0 } = Lo;
+  txtFit(CUP.name + '　けっか', x0 + pw / 2, y0 - 20, fs * 1.3, pw, '#ffd166', 'center');
   const order = cupStanding(), c = Game.cup;
-  const pw = Math.min(420, W * 0.5), x0 = S.l + 16 + Math.max(0, (W - S.l - S.r - 32 - pw - Math.min(260, W * 0.3)) / 2);
-  const rh = small ? (H - S.t - S.b - 60) / 8 : 34, y0 = S.t + 48;
   order.forEach((ch, i) => {
     if (Game.stT < i * 0.1) return;
     const y = y0 + i * rh, me = ch === Game.char;
+    hud.globalAlpha = clamp((Game.stT - i * 0.1) * 5, 0, 1);
     panel(x0, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
-    const col = me ? '#22305a' : '#fff', st = me ? null : undefined;
-    txt((i + 1) + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, col, 'left', st);
+    const col = me ? '#22305a' : '#fff', st = me ? null : undefined, fz = Math.min(fs * 0.85, rh * 0.5);
+    txt((i + 1) + 'い', x0 + 12, y + rh / 2 - 1, Math.min(fs * 0.9, rh * 0.55), col, 'left', st);
     hud.fillStyle = CHARS[ch].ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
-    txt(CHARS[ch].name, x0 + 78, y + rh / 2 - 1, fs * 0.85, col, 'left', st);
-    txt(c.pts[ch] + 'てん', x0 + pw - 12, y + rh / 2 - 1, fs * 0.85, col, 'right', st);
+    txt(CHARS[ch].name, x0 + 78, y + rh / 2 - 1, fz, col, 'left', st);
+    txt(c.pts[ch] + 'てん', x0 + pw - 12, y + rh / 2 - 1, fz, col, 'right', st);
+    hud.globalAlpha = 1;
   });
   const r = order.indexOf(Game.char) + 1;
-  const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
-  txt(r === 1 ? 'カップ ゆうしょう！' : r <= 3 ? r + 'い！ ひょうしょうだい！' : r + 'い　つぎは ゆうしょう！', mx, S.t + 70, fs * 1.0, '#fff', 'center');
-  drawMenu(MENUS.cupEnd, mx, S.t + 110, Math.min(240, W * 0.28), fs * 0.85);
+  txtFit(r === 1 ? 'カップ ゆうしょう！' : r <= 3 ? r + 'い！ ひょうしょうだい！' : r + 'い　つぎは ゆうしょう！', Lo.mx, Lo.msgY, fs * 1.0, Lo.cw, '#fff', 'center');
+  drawPodiumLabels(order.slice(0, 3), order.slice(0, 3).map((ch) => c.pts[ch] + 'てん'), fs);
+  drawMenu(MENUS.cupEnd, Lo.mx, Lo.menuY, Lo.menuW, fs * 0.85);
 }
+
+// ---- レース中の HUD の小さな動き（順位が変わったときの数字・ラップの差）----
+const RHud = { rank: 0, rankPrev: 0, rankT: -9, lapD: null, lapDT: -9, lapRef: 0, gap: null, gapT: 0 };
+function resetRaceHud() {
+  RHud.rank = 0; RHud.rankT = -9; RHud.lapD = null; RHud.lapDT = -9; RHud.gap = null; RHud.gapT = 0;
+  // くらべる自己ベストのラップ：タイムアタックは保存のベストラップ、グランプリは そのクラスのベストラップ
+  const sc = Save.course(Game.course);
+  RHud.lapRef = Race.mode === 'ta' ? sc.taLap || 0 : (sc.lap && sc.lap[Race.cls.id]) || 0;
+}
+// 1 周おわるたびに：自己ベストとの差を出す（このレースの中で速くなったら、それとも くらべる）
+function lapDone() {
+  const P = Race.player;
+  if (!P || !P.lapTimes.length) return;
+  const lt = P.lapTimes[P.lapTimes.length - 1];
+  if (RHud.lapRef > 0) { RHud.lapD = lt - RHud.lapRef; RHud.lapDT = Game.time; }
+  if (!RHud.lapRef || lt < RHud.lapRef) RHud.lapRef = lt;
+}
+const fmtDelta = (d) => (d < 0 ? '-' : '+') + Math.abs(d).toFixed(2);
+// タッチの操作ボタンを出しているか（drawTouchUI と同じ決め方）
+function touchUIOn() { return Input.touchMode || (Input.hasTouch && !Input.padOn && Input.keys.size === 0); }
 
 function drawRaceHud(W, H, fs, small, intro) {
   const S = Input.safe;
@@ -7400,6 +7977,8 @@ function drawRaceHud(W, H, fs, small, intro) {
   if (!P) return;
   const pad = small ? 8 : 14;
   const L = S.l + pad, T0 = S.t + pad;
+  const touch = touchUIOn();
+  const pb = Input.btns.pause;
   // アイテム枠
   const ib = small ? 56 : 72;
   panel(L, T0, ib, ib, 14, 'rgba(255,255,255,.35)', '#fff');
@@ -7415,24 +7994,86 @@ function drawRaceHud(W, H, fs, small, intro) {
   const tx = L + ib + 12;
   txt('ラップ', tx, T0 + 12, fs * 0.7, '#fff', 'left');
   txt(Math.min(P.lap, Race.laps) + '/' + Race.laps, tx + fs * 2.6, T0 + 14, fs * 1.3, '#fff', 'left');
-  txt(fmtTime(Race.state === 'countdown' || Race.state === 'ready' ? 0 : P.finished ? P.finishT : Race.raceT), tx, T0 + 14 + fs * 1.4, fs * 0.95, '#fff', 'left');
+  const timeY = T0 + 14 + fs * 1.4;
+  txt(fmtTime(Race.state === 'countdown' || Race.state === 'ready' ? 0 : P.finished ? P.finishT : Race.raceT), tx, timeY, fs * 0.95, '#fff', 'left');
+  setFont(fs * 0.95);
+  const timeW = hud.measureText('0:00.00').width;
+  // ラップの差（自己ベストとの差）：周がおわってから 4 秒。速ければ みどり、遅ければ あか
+  const ld = Game.time - RHud.lapDT;
+  if (RHud.lapD !== null && ld < 4) {
+    const a = clamp(Math.min(ld * 5, (4 - ld) * 2), 0, 1), pop = 1 + Math.max(0, 0.3 - ld) * 1.2;
+    hud.globalAlpha = a;
+    txt(fmtDelta(RHud.lapD), tx + timeW + 8, timeY, fs * 0.85 * pop, RHud.lapD <= 0 ? '#8ee06a' : '#ff8a7a', 'left');
+    hud.globalAlpha = 1;
+  } else if (Race.mode === 'ta' && Ghost.play && Race.state === 'race' && !P.finished) {
+    // タイムアタック：ゴーストとの差（0.5 秒ごとに はかる）
+    if (Game.time - RHud.gapT > 0.5) { RHud.gapT = Game.time; RHud.gap = Ghost.gapAt(P); }
+    if (RHud.gap !== null) txt('ゴースト ' + fmtDelta(RHud.gap), tx + timeW + 8, timeY, fs * 0.7, RHud.gap <= 0 ? '#b8f5a0' : '#ffc2b8', 'left');
+  }
   // ラップごと（小さく）
   if (!small) P.lapTimes.forEach((lt, i) => txt((i + 1) + ': ' + fmtTime(lt), tx, T0 + 14 + fs * 2.6 + i * fs * 0.95, fs * 0.65, '#e8f0ff', 'left'));
-  // 順位
+  // 右上：ポーズボタン（タッチのとき）の左に順位、その下にミニマップ
+  // ポーズボタンの はし（安全領域の内がわ）。タッチでないときはボタンがないので 画面のはしまで使える
+  const right = touch && pb ? pb.x - pb.r - 8 : W - S.r - pad;
+  let topY = T0;
   if (Race.mode !== 'ta') {
-    const rx = W - S.r - pad - (Input.touchMode ? 64 : 4);
     const rs = small ? 46 : 64;
-    const col = P.rank === 1 ? '#ffd166' : P.rank <= 3 ? '#fff' : '#cfe0ff';
-    txt(String(P.rank), rx - rs * 0.45, T0 + rs * 0.55, rs, col, 'right', '#22305a');
-    txt('い', rx - rs * 0.4, T0 + rs * 0.75, rs * 0.4, col, 'left', '#22305a');
+    // 順位が変わったら：数字が ぽんと大きくなり、上がったら みどり・下がったら あかく光る
+    if (RHud.rank !== P.rank) { if (RHud.rank && Race.state === 'race') { RHud.rankPrev = RHud.rank; RHud.rankT = Game.time; } RHud.rank = P.rank; }
+    const at = Game.time - RHud.rankT;
+    const base = P.rank === 1 ? '#ffd166' : P.rank <= 3 ? '#fff' : '#cfe0ff';
+    let col = base, sc = 1;
+    if (at < 0.9) {
+      sc = 1 + 0.35 * Math.exp(-at * 7) * Math.cos(at * 18);
+      if (at < 0.6) col = P.rank < RHud.rankPrev ? '#8ee06a' : '#ff8a7a';
+    }
+    // 数字と「い」の はばを はかって、右はしを right にそろえる
+    setFont(rs); const nw = hud.measureText(String(P.rank)).width;
+    setFont(rs * 0.4); const sw = hud.measureText('い').width;
+    const sx = right - sw - rs * 0.12, cy = T0 + rs * 0.5;
+    hud.save();
+    hud.translate(sx - nw / 2, cy); hud.scale(sc, sc);
+    txt(String(P.rank), 0, 0, rs, col, 'center', '#22305a');
+    hud.restore();
+    txt('い', sx + 2, cy + rs * 0.2, rs * 0.4, col, 'left', '#22305a');
+    // 上がった・下がったの 小さな矢印
+    if (at < 1.2 && RHud.rankPrev) {
+      hud.globalAlpha = clamp((1.2 - at) * 3, 0, 1);
+      const up = P.rank < RHud.rankPrev;
+      txt(up ? '▲' : '▼', sx - nw - 10, cy - (up ? at * 10 : -at * 10), rs * 0.32, up ? '#8ee06a' : '#ff8a7a', 'right', '#22305a');
+      hud.globalAlpha = 1;
+    }
+    topY = T0 + rs + 2;
   }
-  // ミニマップ
-  const ms = small ? 112 : 160;
+  if (touch && pb) topY = Math.max(topY, pb.y + pb.r + 6);
+  // ミニマップ：右の操作ボタン（アイテムなど）に かからない大きさ・場所に置く。右に入らなければ 左（アイテム枠の下）へ
+  let ms = small ? 112 : 160;
+  let mx = W - S.r - pad - ms, my = topY;
+  if (touch) {
+    let btnTop = H;
+    for (const k in Input.btns) { const b = Input.btns[k]; if (!b.small && b.x > W * 0.5) btnTop = Math.min(btnTop, b.y - b.r); }
+    const room = btnTop - 8 - my;
+    if (room < ms) {
+      if (room >= 96) ms = Math.floor(room);
+      else {
+        // 左がわ：アイテム枠（とラップの表）の下から、スティックの上まで
+        const ly = T0 + ib + (small ? 14 : 14 + P.lapTimes.length * fs * 0.95);
+        const stickTop = Input.stickHome.y - Input.stickR - 24;
+        ms = Math.floor(clamp(stickTop - ly, 70, ms));
+        mx = L; my = ly;
+      }
+    }
+  }
   if (!miniMap.cv || miniMap.size !== ms || miniMap.course !== Course.id) miniMap.build(ms);
-  const mx = W - S.r - pad - ms, my = Race.mode !== 'ta' ? T0 + (small ? 48 : 74) : T0;
   hud.globalAlpha = 0.9;
   hud.drawImage(miniMap.cv, mx, my, ms, ms);
   hud.globalAlpha = 1;
+  // ゴースト（タイムアタック）：うすい白の点
+  if (Ghost.cur) {
+    const [x, y] = miniMap.map(Ghost.cur.x, Ghost.cur.z);
+    hud.globalAlpha = 0.75; hud.fillStyle = '#e8f4ff'; hud.beginPath(); hud.arc(mx + x, my + y, small ? 3.5 : 4.5, 0, TAU); hud.fill();
+    hud.lineWidth = 1.5; hud.strokeStyle = '#5a7ab0'; hud.stroke(); hud.globalAlpha = 1;
+  }
   for (const k of Race.karts) {
     if (k === P) continue;
     const [x, y] = miniMap.map(k.x, k.z);
@@ -7509,42 +8150,99 @@ function drawResults(W, H, fs, small) {
   const S = Input.safe;
   const P = Race.player;
   hud.fillStyle = 'rgba(20,30,60,.35)'; hud.fillRect(0, 0, W, H);
-  const pw = Math.min(520, W * 0.62), x0 = S.l + 16 + (W - S.l - S.r - 32 - pw - Math.min(260, W * 0.3)) / 2;
   if (Race.mode === 'ta') {
+    const pw = Math.min(520, W - S.l - S.r - 24);
     txt('タイムアタック けっか', W / 2, S.t + 28, fs * 1.3, '#ffd166', 'center');
     const y = S.t + 64;
-    panel(W / 2 - pw / 2, y, pw, small ? 150 : 200, 18);
+    panel(W / 2 - pw / 2, y, pw, small ? 166 : 216, 18);
     txt('タイム　' + fmtTime(P.finishT), W / 2, y + 30, fs * 1.4, '#fff', 'center');
     P.lapTimes.forEach((t, i) => txt('ラップ' + (i + 1) + '　' + fmtTime(t), W / 2, y + 62 + i * fs * 1.2, fs * 0.85, '#e8f0ff', 'center'));
     const sc = Save.course(Game.course);
     txt('ベスト ' + fmtTime(sc.taTotal) + '　ベストラップ ' + fmtTime(sc.taLap), W / 2, y + (small ? 130 : 176), fs * 0.75, '#ffd166', 'center');
     if (Game.newRecord && Game.time % 1 < 0.7) txt('しんきろく！', W / 2 + pw / 2 - 10, y - 4, fs * 1.1, '#ff8a7a', 'right');
-    drawMenu(MENUS.results, W / 2, y + (small ? 160 : 216), Math.min(300, W * 0.5), fs * 0.9);
+    if (Game.ghostSaved) txtFit('ゴーストを ほぞんしたよ（つぎから いっしょに はしる）', W / 2, y + (small ? 150 : 198), fs * 0.62, pw - 20, '#cfe6ff', 'center');
+    drawMenu(MENUS.results, W / 2, y + (small ? 176 : 232), Math.min(300, W * 0.5), fs * 0.9);
     return;
   }
-  txt('けっか', x0 + pw / 2, S.t + 24, fs * 1.3, '#ffd166', 'center');
-  const rh = small ? (H - S.t - S.b - 60) / 8 : 34;
-  const y0 = S.t + 44;
+  const Lo = resultsLayout(W, H, fs, small);
+  const { x0, pw, rh, y0 } = Lo;
+  txt('けっか', x0 + pw / 2, y0 - 20, fs * 1.3, '#ffd166', 'center');
   const arr = Race.karts.slice().sort((a, b) => a.rank - b.rank);
   arr.forEach((k, i) => {
     const y = y0 + i * rh;
     const me = k === P;
     const show = Game.stT > i * 0.08;
     if (!show) return;
-    panel(x0, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
-    const c = me ? '#22305a' : '#fff', st = me ? null : undefined;
-    txt(k.rank + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, c, 'left', st);
-    hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
-    txt((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
-    txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), x0 + pw - 12 - (Game.cup ? fs * 4.6 : 0), y + rh / 2 - 1, fs * 0.85, c, 'right', st);
-    if (Game.cup) txt('+' + Game.cup.gain[k.charId] + '　' + Game.cup.pts[k.charId], x0 + pw - 12, y + rh / 2 - 1, fs * 0.8, me ? '#b0662a' : '#ffd166', 'right', st);
+    // 1 行ずつ 右から すべりこむ
+    const sl = (1 - smooth(clamp((Game.stT - i * 0.08) / 0.25, 0, 1))) * 40;
+    hud.globalAlpha = clamp((Game.stT - i * 0.08) * 5, 0, 1);
+    const xx = x0 + sl;
+    panel(xx, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
+    const c = me ? '#22305a' : '#fff', st = me ? null : undefined, fz = Math.min(fs * 0.85, rh * 0.5);
+    txt(k.rank + 'い', xx + 12, y + rh / 2 - 1, Math.min(fs * 0.9, rh * 0.55), c, 'left', st);
+    hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(xx + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
+    txtFit((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, xx + 78, y + rh / 2 - 1, fz, pw - 78 - fs * (Game.cup ? 9.4 : 4.8), c, 'left', st);
+    txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), xx + pw - 12 - (Game.cup ? fs * 4.6 : 0), y + rh / 2 - 1, fz, c, 'right', st);
+    if (Game.cup) txt('+' + Game.cup.gain[k.charId] + '　' + Game.cup.pts[k.charId], xx + pw - 12, y + rh / 2 - 1, fz * 0.95, me ? '#b0662a' : '#ffd166', 'right', st);
+    hud.globalAlpha = 1;
   });
-  const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
+  const mx = Lo.mx;
   const msg = P.rank === 1 ? 'やったね！ 1い！' : P.rank <= 3 ? P.rank + 'い！ ひょうしょうだい！' : 'つぎは もっと上へ！';
-  txt(msg, mx, S.t + 70, fs * 1.0, '#fff', 'center');
-  if (Game.newRecord && Game.time % 1 < 0.7) txt('じこベスト！', mx, S.t + 100, fs * 0.9, '#ff8a7a', 'center');
-  if (Game.cup) txt(CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　ごうけい ' + Game.cup.pts[Game.char] + 'てん', mx, S.t + 44, fs * 0.7, '#ffd166', 'center');
-  drawMenu(Race.net ? netResultsMenu() : Game.cup ? MENUS.cupResults : MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
+  txtFit(msg, mx, Lo.msgY, fs * 1.0, Lo.cw, '#fff', 'center');
+  if (Game.newRecord && Game.time % 1 < 0.7) txt('じこベスト！', mx, Lo.msgY + fs * 1.3, fs * 0.9, '#ff8a7a', 'center');
+  if (Game.cup) txtFit(CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　ごうけい ' + Game.cup.pts[Game.char] + 'てん', mx, Lo.msgY - fs * 1.3, fs * 0.7, Lo.cw, '#ffd166', 'center');
+  drawPodiumLabels(podiumChars(), arr.slice(0, 3).map((k) => (k.estimated ? '' : fmtTime(k.finishT))), fs);
+  drawMenu(Race.net ? netResultsMenu() : Game.cup ? MENUS.cupResults : MENUS.results, mx, Lo.menuY, Lo.menuW, fs * 0.85);
+}
+
+// 結果画面の並べ方：順位の表・表彰台（3D。カメラがここへ映す）・ひとこと・メニュー
+//   横長：左に表、右の列に ひとこと（上）・表彰台（まん中）・メニュー（下）
+//   縦長：上に表（小さめ）、下に 表彰台・ひとこと・メニュー
+function resultsLayout(W, H, fs, small) {
+  const S = Input.safe;
+  fs = fs || ((H < 500 || W < 700) ? 16 : 20);
+  small = small ?? (H < 500 || W < 700);
+  const n = Game.state === 'cupEnd' ? MENUS.cupEnd.length : Race.net ? netResultsMenu().length : Game.cup ? MENUS.cupResults.length : MENUS.results.length;
+  const mh = fs * 0.85 * 2.1, menuH = n * (mh + 8) - 8;
+  const o = {};
+  if (H > W * 1.1) {
+    // 縦長
+    o.pw = W - S.l - S.r - 24; o.x0 = S.l + 12;
+    o.y0 = S.t + 48; o.rh = clamp((H - S.t - S.b) * 0.36 / 8, 24, 34);
+    o.mx = W / 2; o.cw = W - 40; o.menuW = Math.min(300, W * 0.7);
+    o.menuY = H - S.b - 12 - menuH;
+    const top = o.y0 + o.rh * 8 + 8;
+    o.msgY = o.menuY - fs * (Game.newRecord && Game.state === 'results' ? 2.8 : 1.4);
+    o.pod = { x: S.l + 10, y: top, w: W - S.l - S.r - 20, h: Math.max(80, o.msgY - fs - top) };
+  } else {
+    const cw = Math.min(280, W * 0.34);
+    o.pw = Math.min(520, W - S.l - S.r - 32 - cw - 16);
+    o.x0 = S.l + 16 + Math.max(0, (W - S.l - S.r - 32 - o.pw - cw - 16) / 2);
+    o.y0 = S.t + 44; o.rh = small ? (H - S.t - S.b - 56) / 8 : 34;
+    o.mx = o.x0 + o.pw + 16 + cw / 2; o.cw = cw; o.menuW = Math.min(240, cw - 10);
+    o.menuY = H - S.b - 12 - menuH;
+    o.msgY = S.t + (Game.cup || Game.state === 'cupEnd' ? 46 : 30);
+    const top = o.msgY + fs * 1.6;
+    o.pod = { x: o.mx - cw / 2, y: top, w: cw, h: Math.max(80, o.menuY - 8 - top) };
+  }
+  return o;
+}
+// 表彰台の 3 人の上に 順位と名前（3D の位置を画面へ）
+function drawPodiumLabels(chars, sub, fs) {
+  if (!chars || !R.ok) return;
+  chars.forEach((cid, r) => {
+    const t0 = 0.3 + (2 - r) * 0.35 + 0.4;
+    if (Game.stT < t0 || cid === undefined) return;
+    const s = podiumSpot(r);
+    const q = project([s[0], s[1] + 2.3, s[2]]);
+    if (!q) return;
+    hud.globalAlpha = clamp((Game.stT - t0) * 4, 0, 1);
+    const ch = CHARS[cid], me = cid === Game.char;
+    txt((r + 1) + 'い', q[0], q[1] - fs * 0.9, fs * (r === 0 ? 1.15 : 0.95), ['#ffd166', '#e8eefc', '#f0b27a'][r], 'center', '#22305a');
+    txt(ch.name, q[0], q[1] + fs * 0.25, fs * 0.72, me ? '#ffd166' : '#fff', 'center', '#22305a');
+    if (sub && sub[r]) txt(sub[r], q[0], q[1] + fs * 1.15, fs * 0.6, '#e8f0ff', 'center', '#22305a');
+    hud.globalAlpha = 1;
+  });
 }
 
 // ---------------- メインループ ----------------
@@ -7581,8 +8279,17 @@ function stepFrame(dt) {
   if ((S === 'title' || S === 'settings' || S === 'chars' || S === 'class' || S === 'course' || S === 'net') && Race.mode === 'demo' && Race.raceT > 200) startDemo();
   if (S !== 'pause' || netRace) {
     Fx.update(dt);
+    Confetti.update(dt);
+    Skids.update(dt);
     for (const k of Race.karts) kartVisual(k, dt);
+    // 表彰台の紙ふぶき：結果が出てから 少しずつ
+    const pod = podiumChars();
+    if (pod && Game.stT < 5 && Math.floor((Game.stT - dt) * 1.6) !== Math.floor(Game.stT * 1.6)) {
+      const pp = podiumPos();
+      Confetti.burst(pp[0] + (Math.random() - 0.5) * 4, pp[1] + 6, pp[2] + (Math.random() - 0.5) * 2, 30, 3);
+    }
   }
+  Ghost.update();
   updateCamera(dt);
   const P = Race.player;
   const active = !!P && (S === 'race' || S === 'intro') && !P.rescue;
@@ -7602,7 +8309,7 @@ function boot() {
   startDemo();
   window.KART = {
     Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, BgmTrack, Engine, CHARS, CLASSES, Save, Items, debug,
-    Net, NetSim, NetCode, NetUI,
+    Net, NetSim, NetCode, NetUI, Ghost, Confetti, Skids,
     simulate, startRace, startDemo, goTitle, setState, startCup, COURSES, COURSE_LIST, setupAI,
     renderOnly() { render(); drawHud(); }, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）

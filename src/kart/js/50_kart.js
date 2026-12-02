@@ -300,11 +300,13 @@ function wallCollide(k) {
       bounce(k, nx, nz, 0.45);
     }
   }
+  // 飾りがあとから足した当たる物に 高さ（c.y）を入れる（最初の 1 回だけ。40_track.js）
+  Track.fixColliders();
   for (const c of Track.colliders) {
     const dx = k.x - c.x, dz = k.z - c.z;
     const rr = c.r + 0.85;
-    // 高さ c.y のある物（コースの定義の物）は、その高さのまわりだけ当たる
-    if (dx * dx + dz * dz < rr * rr && (c.y === undefined ? k.y < -99 + c.h + 50 : k.y > c.y - 2 && k.y < c.y + c.h)) {
+    // その物の高さのまわりだけ当たる（ジャンプで上を とびこえられる・下の島の物には当たらない）
+    if (dx * dx + dz * dz < rr * rr && k.y > c.y - 2 && k.y < c.y + c.h) {
       const d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
       k.x = c.x + nx * rr; k.z = c.z + nz * rr;

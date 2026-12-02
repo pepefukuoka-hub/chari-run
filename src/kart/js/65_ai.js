@@ -26,6 +26,7 @@ function aiFill(k, dt) {
     I.steer = 0; I.brake = false; I.drift = false;
     return;
   }
+  Track.fixColliders(); // 飾りの当たる物も よける線にする（40_track.js）
   const i = k.ti;
   const sp = Math.max(0, k.spd);
   // 先の点をねらう（速いほど遠く）

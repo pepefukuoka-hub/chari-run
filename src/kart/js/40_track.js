@@ -159,6 +159,35 @@ const Track = {
       const d0 = this.local(m.x, m.z, m.i, this._l).d;
       avoid.push({ i: m.i, d: d0 - Math.sign(d0) * m.R, r: m.tooth + 0.4 });
     }
+    this.applyAvoid(avoid);
+    this.colN = this.colliders.length;
+  },
+  // 飾り（decor）があとから足した当たる物の仕上げ。高さ y を書いていない物は、その場所の地面の高さを入れる
+  // （書いていないと 50_kart.js で高さの判定ができず、当たらなかった）。道の上・道のすぐそばの物は CPU がよける
+  // 飾りは Course.build で Track.build のあとに足されるので、最初に当たり判定をするときに 1 回だけ呼ぶ（colN でおぼえる）
+  fixColliders() {
+    if (this.colN === this.colliders.length) return;
+    const add = [];
+    for (let n = this.colN || 0; n < this.colliders.length; n++) {
+      const c = this.colliders[n];
+      if (c.i === undefined) c.i = this.nearest(c.x, c.z, c.y ?? null, 4);
+      if (c.y === undefined) {
+        const h = this.terH(c.x, c.z);
+        c.y = h !== null ? h : c.i >= 0 ? this.py[c.i] : 0;
+      }
+      if (c.i < 0) continue;
+      const d = this.local(c.x, c.z, c.i, this._l).d;
+      // 道（縁石まで）に かかる物だけ（buildExtras の obst と同じ決め方。高さが道とちがう物＝下の島の物は のぞく）
+      if (Math.abs(d) < this.w[c.i] + KERB_W + c.r && Math.abs(c.y - this.py[c.i]) < 6) {
+        this.obst.push(c);
+        add.push({ i: c.i, d, r: c.r });
+      }
+    }
+    this.applyAvoid(add);
+    this.colN = this.colliders.length;
+  },
+  // CPU の走る線を、当たる物の反対がわへ寄せる（avoid：{ i, d, r } の列）
+  applyAvoid(avoid) {
     if (avoid.length) {
       const N = this.N, push = new Float32Array(N), wt = new Float32Array(N);
       for (const c of avoid) {
