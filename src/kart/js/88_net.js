@@ -610,6 +610,8 @@ const NET_INTRO = 2.6;
 
 // ---------------- 画面（コードのやりとり・へや）----------------
 // 文字を打つ欄が要るので、ここだけ HTML で作る（キャンバスの上にかぶせる）
+// 入力欄（textarea）の背景は わざと少しだけ透かす（.98）。まっ白（不透明）でスクロールする欄だと、ブラウザが
+// 「うしろは見えない」と考えて 3D のキャンバスの一部を描かなくなり、その場所がずれて 欄の下に濃い青の四角が出ていた
 const NetUI = {
   el: null, screen: '', busy: false, statusText: '',
   css: `
@@ -625,8 +627,8 @@ font-family:"Hiragino Maru Gothic ProN","Hiragino Kaku Gothic ProN","BIZ UDPGoth
 #net .col{flex:1;min-width:0;background:rgba(30,50,100,.6);border:2px solid rgba(255,255,255,.6);border-radius:16px;padding:8px 10px}
 #net .step{font-size:16px;margin:0 0 6px;line-height:1.3}
 #net .num{display:inline-block;background:#ffd166;color:#22305a;border-radius:50%;width:24px;height:24px;text-align:center;line-height:24px;margin-right:6px}
-#net textarea{display:block;width:100%;height:78px;font:16px/1.2 ui-monospace,Menlo,monospace;border-radius:10px;border:2px solid #fff;padding:5px 7px;resize:none;color:#22305a;background:#fff;word-break:break-all;-webkit-user-select:text;user-select:text}
-#net textarea[readonly]{background:#fff8e0}
+#net textarea{display:block;width:100%;height:78px;font:16px/1.2 ui-monospace,Menlo,monospace;border-radius:10px;border:2px solid #fff;padding:5px 7px;resize:none;color:#22305a;background:rgba(255,255,255,.98);word-break:break-all;-webkit-user-select:text;user-select:text}
+#net textarea[readonly]{background:rgba(255,248,224,.98)}
 #net button{font:inherit;font-size:16px;border:2px solid #fff;border-radius:22px;padding:6px 14px;min-height:42px;margin:6px 6px 0 0;background:rgba(30,50,100,.75);color:#fff;cursor:pointer}
 #net button.main,#net button.on{background:#ffd166;color:#22305a}
 #net button:disabled{opacity:.4}

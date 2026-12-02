@@ -188,7 +188,28 @@ function buildKartModels() {
     }
     Models.millBlades = gg.mesh();
   }
+  // 紙ふぶきの 1 枚（白。色は描くときに tint でつける）
+  Models.confetti = new Geo().box(T(0, 0, 0, 0.2, 0.012, 0.13), WHITE).mesh();
+  Models.podium = buildPodium();
   for (const k in Models) if (Models[k] && Models[k].count) Models[k].name = k;
+}
+// 表彰台：雲の上に 3 つの台（まん中が 1い。前が +z、前から見て左（-x）が 2い・右（+x）が 3い）。台の前に 金・銀・銅の帯
+function buildPodium() {
+  const g = new Geo(0.04);
+  const cream = hex(0xfff3dc), side = hex(0xe8d8bc);
+  const bands = [hex(0xffd166), hex(0xd6dbe8), hex(0xe0a070)];
+  for (const [x, r, h] of [[0, 0, 1.55], [-3.1, 1, 1.05], [3.1, 2, 0.7]]) {
+    g.box(T(x, h / 2, 0, 2.9, h, 2.8), (p, n) => (n[1] > 0.5 ? cream : side));
+    g.box(T(x, h * 0.55, 1.41, 2.5, Math.min(0.42, h * 0.4), 0.04), bands[r]);
+    // 帯の上の ほし（1い だけ 3 つ、2い 2 つ、3い 1 つ）
+    for (let k = 0; k < 3 - r; k++) g.sphere(T(x + (k - (2 - r) / 2) * 0.45, h * 0.55, 1.45, 0.13, 0.13, 0.05), hex(0xfff8e0), 8, 4);
+  }
+  // 雲の土台
+  const cl = (p) => mixc(hex(0xdde8f5), COL.white, clamp(p[1] * 0.5 + 0.5, 0, 1));
+  for (const [x, z, s] of [[0, 0, 4.2], [-3.6, 0.4, 3], [3.6, -0.2, 3.2], [-1.5, -1.8, 3], [1.8, 1.6, 2.6], [5.5, 1, 2], [-5.6, -1, 2.1]]) {
+    g.sphere(T(x, -0.55, z, s, s * 0.36, s * 0.8), cl, 12, 7, { flat: true });
+  }
+  return g.mesh();
 }
 
 // 丸い影を地面に落とす（着地位置の目安）
