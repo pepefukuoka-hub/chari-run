@@ -24,9 +24,9 @@ const Save = {
 Save.load();
 
 const Game = {
-  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results
+  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | net（通信対戦のへや。88_net.js の HTML 画面）
   time: 0, stT: 0,
-  mode: 'gp',       // gp | ta
+  mode: 'gp',       // gp | ta | net
   char: Save.data.last.char || 0,
   cls: Save.data.last.cls ?? 1,
   course: 0,
@@ -65,6 +65,7 @@ const MENUS = {
   title: [
     { id: 'gp', label: () => 'グランプリ' },
     { id: 'ta', label: () => 'タイムアタック' },
+    { id: 'net', label: () => 'ともだちと たいせん' },
     { id: 'settings', label: () => 'せってい' },
   ],
   settings: [
@@ -77,6 +78,23 @@ const MENUS = {
   pause: [
     { id: 'resume', label: () => 'つづける' },
     { id: 'retry', label: () => 'さいしょから' },
+    { id: 'quit', label: () => 'タイトルへ' },
+  ],
+  // 通信対戦：レースは止められないので「つづける」と「ぬける」だけ
+  netPause: [
+    { id: 'resume', label: () => 'つづける' },
+    { id: 'quit', label: () => 'たいせんを やめる' },
+  ],
+  netResultsHost: [
+    { id: 'again', label: () => 'もういちど' },
+    { id: 'lobby', label: () => 'へやへ もどる' },
+    { id: 'quit', label: () => 'やめる' },
+  ],
+  netResultsGuest: [
+    { id: 'lobby', label: () => 'へやへ もどる' },
+    { id: 'quit', label: () => 'やめる' },
+  ],
+  netResultsAlone: [
     { id: 'quit', label: () => 'タイトルへ' },
   ],
   results: [
@@ -109,6 +127,7 @@ function update(dt) {
   if (S === 'title') {
     const id = menuInput(MENUS.title);
     if (id === 'gp' || id === 'ta') { Game.mode = id; setState('chars'); Game.sel = Game.char; }
+    else if (id === 'net') { setState('net'); NetUI.show('home'); }
     else if (id === 'settings') setState('settings');
   } else if (S === 'settings') {
     const id = menuInput(MENUS.settings);
@@ -116,7 +135,7 @@ function update(dt) {
     else if (id === 'sfx') Sound.setSfx(!Sound.sfxOn);
     else if (id === 'auto') setAutoAccel(!Input.autoAccel);
     else if (id === 'quality') Perf.cycle();
-    else if (id === 'back' || Input.backP) { setState('title'); Game.sel = 2; }
+    else if (id === 'back' || Input.backP) { setState('title'); Game.sel = 3; }
   } else if (S === 'chars') updateChars();
   else if (S === 'class') {
     const n = CLASSES.length;
@@ -132,6 +151,8 @@ function update(dt) {
     if (ok) { Sound.play('select'); startRace(); }
     if (Input.backP) { setState(Game.mode === 'gp' ? 'class' : 'chars'); Game.sel = Game.char; }
   } else if (S === 'intro') {
+    // 通信対戦：まわりこみも レースの時間（cdT）で決まる。とばせない
+    if (Race.net) { if (Race.state !== 'countdown' || Race.cdT <= 3) setState('race'); return; }
     if ((Input.okP || Input.tapP || Input.driftP) && Game.stT > 0.3) Game.stT = 9;
     if (Game.stT > 2.6) { setState('race'); Race.startCountdown(); }
   } else if (S === 'race') {
@@ -139,17 +160,28 @@ function update(dt) {
     for (const e of Race.events) {
       if (e.kind === 'lap') showMsg('ラップ ' + Race.player.lap + ' / ' + Race.laps, 1.6);
       if (e.kind === 'final') showMsg('ファイナルラップ！', 2.2, '#ffd166');
-      if (e.kind === 'goal') { showMsg('ゴール！', 3, '#ffd166'); saveRecords(); }
+      if (e.kind === 'goal') { showMsg('ゴール！', 3, '#ffd166'); if (!Race.net) saveRecords(); }
     }
     Race.events.length = 0;
     if (Race.state === 'race' && Race.raceT < 0.05 && Race.player && Race.player.startDash === 1) { showMsg('スタートダッシュ！', 1.4, '#8fd3ff'); Race.player.startDash = 2; }
     if (Race.state === 'done' && !Game.doneAt) Game.doneAt = Game.time;
     if (Race.state === 'done' && Game.time - Game.doneAt > 1.5) { Game.doneAt = 0; setState('results'); }
+  } else if (S === 'pause' && Race.net) {
+    // 通信対戦のポーズ：うしろでレースは進みつづける
+    const id = menuInput(MENUS.netPause);
+    if (id === 'resume' || Input.pauseP) setState('race');
+    else if (id === 'quit') { Net.leave(); goTitle(); }
   } else if (S === 'pause') {
     const id = menuInput(MENUS.pause);
     if (id === 'resume' || Input.pauseP) setState('race');
     else if (id === 'retry') startRace();
     else if (id === 'quit') goTitle();
+  } else if (S === 'results' && Race.net) {
+    if (Game.stT < 0.8) return;
+    const id = menuInput(netResultsMenu());
+    if (id === 'again') { if (Net.players.length >= 2) Net.hostStart(); else { Net.broadcast({ t: 'tolobby' }); goNetLobby(); } }
+    else if (id === 'lobby') { if (Net.role === 'host') Net.broadcast({ t: 'tolobby' }); goNetLobby(); }
+    else if (id === 'quit') { Net.leave(); goTitle(); }
   } else if (S === 'results') {
     if (Game.stT < 0.8) return;
     const id = menuInput(MENUS.results);
@@ -158,6 +190,7 @@ function update(dt) {
     else if (id === 'title') goTitle();
   }
 }
+function netResultsMenu() { return !Net.role ? MENUS.netResultsAlone : Net.role === 'host' ? MENUS.netResultsHost : MENUS.netResultsGuest; }
 function hitRect(r) { return Input.tapX >= r.x && Input.tapX <= r.x + r.w && Input.tapY >= r.y && Input.tapY <= r.y + r.h; }
 function goTitle() { setState('title'); startDemo(); }
 
@@ -214,7 +247,7 @@ function updateCamera(dt) {
     Cam.snapNext = false;
     return;
   }
-  if (K && (S === 'race' || S === 'pause' || S === 'results')) { if (S !== 'pause') camFollow(K, dt, kartPos(K)); return; }
+  if (K && (S === 'race' || S === 'pause' || S === 'results')) { if (S !== 'pause' || Race.net) camFollow(K, dt, kartPos(K)); return; }
   // タイトル：先頭あたりのカートを順に追う
   Game.demoT += dt;
   if (Game.demoT > 9) { Game.demoT = 0; Game.demoK = (Game.demoK + 3) % Race.karts.length; Cam.snapNext = true; }
@@ -418,6 +451,7 @@ function drawHud() {
       drawMenu(MENUS.pause, W / 2, H * 0.32, Math.min(300, W * 0.6), fs);
     }
   } else if (S === 'results') drawResults(W, H, fs, small);
+  // S === 'net' のときは HTML の画面（88_net.js）が上にかぶさるので、ここでは描かない
 }
 
 function drawTitle(W, H, fs, small) {
@@ -588,6 +622,8 @@ function drawRaceHud(W, H, fs, small, intro) {
     hud.globalAlpha = 1;
     my2 += fs * 2.4;
   }
+  // 通信対戦：相手の名前・つうしんの ようす
+  if (Race.net) { drawNameTags(W, H); drawNetStatus(W, H, fs); }
   // 逆走
   if (P.wrongT > 1.0 && !P.finished) {
     if (Math.floor(Game.time * 3) % 2 === 0) {
@@ -654,14 +690,14 @@ function drawResults(W, H, fs, small) {
     const c = me ? '#22305a' : '#fff', st = me ? null : undefined;
     txt(k.rank + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, c, 'left', st);
     hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
-    txt(k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
+    txt((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
     txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), x0 + pw - 12, y + rh / 2 - 1, fs * 0.85, c, 'right', st);
   });
   const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
   const msg = P.rank === 1 ? 'やったね！ 1い！' : P.rank <= 3 ? P.rank + 'い！ ひょうしょうだい！' : 'つぎは もっと上へ！';
   txt(msg, mx, S.t + 70, fs * 1.0, '#fff', 'center');
   if (Game.newRecord && Game.time % 1 < 0.7) txt('じこベスト！', mx, S.t + 100, fs * 0.9, '#ff8a7a', 'center');
-  drawMenu(MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
+  drawMenu(Race.net ? netResultsMenu() : MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
 }
 
 // ---------------- メインループ ----------------
@@ -685,14 +721,18 @@ function frame(now) {
 }
 function stepFrame(dt) {
   pollInput();
-  if (Race.player && Race.player.ctrl.poll) Race.player.ctrl.poll();
+  const netRace = Race.net && NetSim.on;
+  if (netRace) NetSim.local.poll();
+  else if (Race.player && Race.player.ctrl.poll) Race.player.ctrl.poll();
   update(dt);
   const S = Game.state;
-  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'chars' || S === 'class' || S === 'course';
-  if (run && Race.state !== 'idle') Race.update(dt);
+  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'chars' || S === 'class' || S === 'course' || S === 'net';
+  // 通信対戦は 88_net.js の NetSim.tick が進める（入力のやりとり・巻き戻し・時間あわせ）。ポーズ中も止めない
+  if (netRace) { if (S === 'intro' || S === 'race' || S === 'pause' || S === 'results') NetSim.tick(dt); }
+  else if (run && Race.state !== 'idle') Race.update(dt);
   // タイトルの背景のレースは、終わったらやり直す
-  if ((S === 'title' || S === 'settings' || S === 'chars' || S === 'class' || S === 'course') && Race.mode === 'demo' && Race.raceT > 200) startDemo();
-  if (S !== 'pause') {
+  if ((S === 'title' || S === 'settings' || S === 'chars' || S === 'class' || S === 'course' || S === 'net') && Race.mode === 'demo' && Race.raceT > 200) startDemo();
+  if (S !== 'pause' || netRace) {
     Fx.update(dt);
     for (const k of Race.karts) kartVisual(k, dt);
   }
@@ -715,6 +755,7 @@ function boot() {
   startDemo();
   window.KART = {
     Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, Engine, CHARS, CLASSES, Save, Items, debug,
+    Net, NetSim, NetCode, NetUI,
     simulate, startRace, startDemo, goTitle, setState, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）
     step(sec) { const n = Math.round(sec / (1 / 60)); for (let i = 0; i < n; i++) stepFrame(1 / 60); render(); drawHud(); clearPressed(); },

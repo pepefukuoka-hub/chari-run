@@ -14,17 +14,22 @@ const Race = {
   stepN: 0,              // 何ステップ目か（通信の入力あわせに使う）
   acc: 0,                // 時間のたまり（固定刻み用）
   alpha: 0,              // 描くときの補い（0〜1）
-  seed: 1, rng: makeRng(1),
+  seed: 1, rng: makeStateRng(1),
+  net: false,            // 通信対戦中（88_net.js）。true のとき、ゴール・おしまいの決め方を「どの端末でも同じ」にする
+  replaying: false,      // 巻き戻して計算しなおし中（音・粒・できごとを出さない）
   finishOrder: [],
   events: [],            // 画面に出すできごと（ラップ・ファイナルラップ など）。90_game.js が読む
   doneT: 0,
 
   // opts: { mode, cls, course, chars: [自分のキャラ, ...CPU], seed, playerIndex }
+  // 通信対戦：opts.net = { humans: 人の数 H, me: 自分の番号 }。chars の 0〜H-1 が人（netController で動く）、のこりが CPU
   setup(opts) {
     this.mode = opts.mode || 'gp';
     this.cls = CLASSES[opts.cls ?? 1];
     this.seed = opts.seed ?? ((Date.now() & 0xffffff) | 1);
-    this.rng = makeRng(this.seed);
+    this.rng = makeStateRng(this.seed);
+    this.net = !!opts.net;
+    this.replaying = false;
     if (Course.id !== (opts.course ?? 0)) Course.build(opts.course ?? 0);
     this.laps = Course.def.laps || 3;
     this.karts = [];
@@ -37,14 +42,27 @@ const Race = {
     const order = [];
     const n = this.mode === 'ta' ? 1 : chars.length;
     for (let c = 0; c < n; c++) order.push(c);
-    const pSlot = this.mode === 'gp' ? Math.min(5, n - 1) : 0;
-    if (pIdx >= 0) { order.splice(order.indexOf(pIdx), 1); order.splice(pSlot, 0, pIdx); }
+    const H = opts.net ? opts.net.humans : 0;
+    if (H) {
+      // 人は まとめて 5 番手あたりから（CPU がいないときは 先頭から）。だれがどこかは 種で決める（どの端末でも同じ）
+      const hs = [];
+      for (let h = 0; h < H; h++) hs.splice(Math.floor(this.rng() * (hs.length + 1)), 0, h);
+      const base = n > H ? Math.min(4, n - H) : 0;
+      order.length = 0;
+      for (let c = H; c < n; c++) order.push(c);
+      order.splice(base, 0, ...hs);
+    } else {
+      const pSlot = this.mode === 'gp' ? Math.min(5, n - 1) : 0;
+      if (pIdx >= 0) { order.splice(order.indexOf(pIdx), 1); order.splice(pSlot, 0, pIdx); }
+    }
     for (let slot = 0; slot < n; slot++) {
       const c = order[slot];
-      const isP = c === pIdx;
-      const ctrl = isP ? localController() : cpuController(1);
+      const human = c < H;
+      const isP = H ? c === opts.net.me : c === pIdx;
+      const ctrl = human ? netController(c) : isP ? localController() : cpuController(1);
       const k = makeKart(slot, chars[c], ctrl);
-      if (!isP) setupAI(k, this.rng, this.cls);
+      k.human = human ? c : -1;
+      if (!isP && !human) setupAI(k, this.rng, this.cls);
       if (isP) this.player = k;
       const back = 7 + slot * 4.2, side = (slot % 2 ? 1 : -1) * 2.6;
       const i = Track.wrap(-Math.round(back / Track.step));
@@ -55,7 +73,7 @@ const Race = {
       k.rank = slot + 1;
       this.karts.push(k);
     }
-    if (pIdx < 0) this.player = null;
+    if (pIdx < 0 && !H) this.player = null;
     if (this.mode === 'ta' && this.player) { this.player.item = 'dash'; this.player.itemN = 3; }
     this.state = 'ready';
     this.cdT = 3; this.raceT = 0; this.stepN = 0; this.acc = 0; this.doneT = 0;
@@ -83,7 +101,7 @@ const Race = {
     if (this.state === 'countdown') {
       this.cdT -= dt;
       const c = Math.ceil(this.cdT);
-      if (c !== this.lastCd && c > 0) { this.lastCd = c; Sound.play('cd'); }
+      if (c !== this.lastCd && c > 0 && c <= 3) { this.lastCd = c; Sound.play('cd'); }
       for (const k of this.karts) {
         k.ctrl.fill(k, dt);
         // スタートダッシュ：アクセルを踏みはじめた時刻を覚える
@@ -110,6 +128,14 @@ const Race = {
     for (const k of this.karts) this.progress(k, dt);
     this.ranking();
     if (!this.player && this.state === 'race' && this.karts.every((k) => k.finished)) this.state = 'done';
+    if (this.net) {
+      // 通信対戦：人（CPU に代わった人はのぞく）がみんなゴールしたら、CPU を 8 秒まって おしまい
+      if (this.state === 'race' && this.karts.every((k) => k.human < 0 || k.dropped || k.finished)) {
+        this.doneT += dt;
+        if (this.karts.every((k) => k.finished) || this.doneT > 8) this.finishAll();
+      }
+      return;
+    }
     if (this.state === 'finish' || this.state === 'done') {
       this.doneT += dt;
       // みんなゴールしたか、12 秒たったら おしまい
@@ -138,10 +164,12 @@ const Race = {
       if (k.lap >= this.laps) {
         k.finished = true; k.finishT = t;
         this.finishOrder.push(k);
+        // 通信対戦：ゴールした人は どの端末でも同じフレームで CPU に代わる
+        if (this.net && k.human >= 0 && k.ctrl.kind !== 'cpu') { k.ctrl = cpuController(1); setupAI(k, this.rng, this.cls); k.ai.speedK = 0.95; }
         if (k === this.player) this.playerFinished();
       } else {
         k.lap++;
-        if (k === this.player) {
+        if (k === this.player && !this.replaying) {
           if (k.lap === this.laps) { this.events.push({ kind: 'final', t: 0 }); Sound.play('final'); Music.setStyle({ bpm: 168, key: 1 }); }
           else { this.events.push({ kind: 'lap', t: 0 }); Sound.play('lap'); }
         }
@@ -157,7 +185,12 @@ const Race = {
     });
     arr.forEach((k, i) => { k.rank = i + 1; });
     // 追い上げ：自分との差で CPU の速さを少しだけ変える
-    const P = this.player;
+    // 通信対戦では「まだ走っている人のうち いちばん前の人」とくらべる（どの端末でも同じになるように）
+    let P = this.player;
+    if (this.net) {
+      P = null;
+      for (const k of this.karts) if (k.human >= 0 && !k.dropped && !k.finished && (!P || k.prog > P.prog)) P = k;
+    }
     for (const k of this.karts) {
       if (!k.ai) continue;
       if (!P || P.finished) { k.ai.rubber = 1; continue; }
@@ -167,6 +200,13 @@ const Race = {
   },
   playerFinished() {
     const P = this.player;
+    if (this.net) {
+      if (this.replaying) return;
+      this.events.push({ kind: 'goal', t: 0 });
+      Sound.play(P.rank <= 3 ? 'goal' : 'lose');
+      Music.setStyle({ bpm: 120, key: 0 });
+      return;
+    }
     this.state = 'finish';
     this.doneT = 0;
     // ゴールしたら CPU が運転を代わる
@@ -190,6 +230,88 @@ const Race = {
     this.state = 'done';
   },
 };
+
+// ---- スナップショット（通信対戦の巻き戻し・再同期に使う）----
+// 物理に関わる状態だけを、カートの番号（Race.karts の添字 = k.id）で表した ただのデータにする（JSON にしてそのまま送れる）
+// 見た目だけの値（傾き・車輪の回転・火花の間隔）と、変わらない物（キャラ・重さ）は入れない
+const KART_SNAP_SKIP = new Set(['ch', 'wt', 'pitch', 'roll3', 'visYaw', 'wheelA', 'sparkT']);
+// 種つき乱数（makeRng と同じ計算）。いまの状態 f.s を読み書きできる
+function makeStateRng(seed) {
+  const f = () => {
+    f.s = (f.s + 0x6d2b79f5) >>> 0;
+    let t = f.s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  f.s = seed >>> 0;
+  return f;
+}
+function snapKart(k) {
+  const o = {};
+  for (const key in k) {
+    if (KART_SNAP_SKIP.has(key)) continue;
+    const v = k[key];
+    if (key === 'ctrl') o.ctrl = v.kind === 'net' ? v.h : v.kind === 'local' ? -2 : -1;
+    else if (key === 'onRamp') o.onRamp = v === null || v === 'air' ? v : Track.ramps.indexOf(v);
+    else if (v && typeof v === 'object') o[key] = Array.isArray(v) ? v.slice() : Object.assign({}, v);
+    else o[key] = v;
+  }
+  return o;
+}
+function loadKart(k, o) {
+  for (const key of Object.keys(k)) if (!KART_SNAP_SKIP.has(key) && !(key in o)) delete k[key];
+  for (const key in o) {
+    const v = o[key];
+    if (key === 'ctrl') {
+      if (v >= 0) k.ctrl = k.ctrl.kind === 'net' && k.ctrl.h === v ? k.ctrl : netController(v);
+      else if (v === -2) k.ctrl = k.ctrl.kind === 'local' ? k.ctrl : localController();
+      else k.ctrl = k.ctrl.kind === 'cpu' ? k.ctrl : cpuController(1);
+    } else if (key === 'onRamp') k.onRamp = v === null || v === 'air' ? v : Track.ramps[v];
+    else if (v && typeof v === 'object') k[key] = Array.isArray(v) ? v.slice() : Object.assign({}, v);
+    else k[key] = v;
+  }
+}
+Object.assign(Race, {
+  // いまの状態をまるごと保存（Race の進み・乱数・全カート・飛んでいる物・くじ箱）
+  save() {
+    const K = this.karts;
+    return {
+      stepN: this.stepN, state: this.state, cdT: this.cdT, lastCd: this.lastCd, raceT: this.raceT, doneT: this.doneT,
+      rng: this.rng.s,
+      finish: this.finishOrder.map((k) => k.id),
+      karts: K.map(snapKart),
+      items: Items.list.map((it) => Object.assign({}, it, { owner: it.owner ? it.owner.id : -1, target: it.target ? it.target.id : -1 })),
+      boxes: Track.boxes.map((b) => [b.gone, b.t]),
+    };
+  },
+  // 保存した状態にもどす（カートの物は 作りなおさず 中身だけ入れかえる。描くための前の位置もそろう）
+  load(s) {
+    const K = this.karts;
+    this.stepN = s.stepN; this.state = s.state; this.cdT = s.cdT; this.lastCd = s.lastCd; this.raceT = s.raceT; this.doneT = s.doneT;
+    this.rng.s = s.rng >>> 0;
+    this.finishOrder = s.finish.map((i) => K[i]);
+    s.karts.forEach((o, i) => loadKart(K[i], o));
+    Items.list.length = 0;
+    for (const o of s.items) Items.list.push(Object.assign({}, o, { owner: K[o.owner] || null, target: o.target >= 0 ? K[o.target] : null }));
+    s.boxes.forEach((b, i) => { if (Track.boxes[i]) { Track.boxes[i].gone = b[0]; Track.boxes[i].t = b[1]; } });
+  },
+  // 状態のハッシュ（ずれの検出用。小数はビットのまま混ぜる）
+  hashOf(s) {
+    let h = 0x811c9dc5 ^ s.stepN;
+    const mix = (v) => { _hf[0] = v; h = Math.imul(h ^ _hu[0], 16777619); h = Math.imul(h ^ _hu[1], 16777619); };
+    mix(s.rng); mix(s.raceT); mix(s.cdT);
+    for (const k of s.karts) {
+      mix(k.x); mix(k.y); mix(k.z); mix(k.yaw); mix(k.spd); mix(k.vy); mix(k.ix); mix(k.iz); mix(k.prog); mix(k.lap);
+      mix(k.spinT); mix(k.boostT); mix(k.driftT); mix(ITEM_KEYS.indexOf(k.item)); mix(k.roll); mix(k.rank); mix(k.ctrl);
+    }
+    mix(s.items.length);
+    for (const it of s.items) { mix(it.x); mix(it.y); mix(it.z); mix(it.life); }
+    for (const b of s.boxes) mix(b[0]);
+    return h >>> 0;
+  },
+});
+const _hf = new Float64Array(1), _hu = new Uint32Array(_hf.buffer);
 
 // デバッグ・自動テスト用：CPU だけで速く走らせる（画面は描かない）
 function simulate(seconds) {
