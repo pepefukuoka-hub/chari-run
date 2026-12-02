@@ -53,6 +53,24 @@ function aiFill(k, dt) {
     const ahead = dx * Math.sin(k.yaw) + dz * Math.cos(k.yaw);
     if (ahead > 0 && ahead < 16) { Track.local(it.x, it.z, i, _al); if (Math.abs(_al.d - myD) < 2.4) { A.side = _al.d > myD ? -1 : 1; A.sideT = 0.5; } }
   }
+  // 道の上の当たる物（雪だるまなど）と、回る歯車の歯をよける（走る線もずらしてあるので、ここは近くなってからの念押し）
+  if (Track.obst.length || Track.movers.length) {
+    const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
+    const avoidAt = (x, z, r) => {
+      const dx = x - k.x, dz = z - k.z;
+      if (dx * dx + dz * dz > 324) return;
+      const ahead = dx * fx + dz * fz;
+      if (ahead < 0 || ahead > 14) return;
+      Track.local(x, z, i, _al);
+      if (Math.abs(_al.d - myD) < r + 1.4) { A.side = _al.d > myD ? -1 : 1; A.sideT = 0.4; }
+    };
+    for (const c of Track.obst) avoidAt(c.x, c.z, c.r);
+    for (const m of Track.movers) {
+      const dx = m.x - k.x, dz = m.z - k.z;
+      if (dx * dx + dz * dz > 900) continue;
+      for (const t of m.teeth) avoidAt(t.x, t.z, m.tooth);
+    }
+  }
   off += A.side * 3;
   const lim = Track.w[j] - 1.6;
   off = clamp(off, -lim, lim);

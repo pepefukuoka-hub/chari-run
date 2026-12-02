@@ -27,7 +27,9 @@ const WEIGHT = [
   { name: 'ふつう', acc: 1.0, top: 1.0, hand: 1.0, mass: 1.35 },
   { name: 'おもい', acc: 0.86, top: 1.022, hand: 0.92, mass: 1.75 },
 ];
-const SURF_MUL = [1, 0.97, 0.56, 0.5, 1, 1]; // 道・縁石・草・砂・加速板・ジャンプ台
+const SURF_MUL = [1, 0.97, 0.56, 0.5, 1, 1, 1]; // 道・縁石・草・砂・加速板・ジャンプ台・氷
+// 氷の上：横すべりが残りやすく（ix/iz のへり方がゆっくり）、加速が弱い
+const ICE = { keep: 0.62, decay: 1.3, acc: 0.7 };
 
 function makeKartInput() { return { steer: 0, accel: 0, brake: false, drift: false, item: false }; }
 function copyKartInput(a, b) { b.steer = a.steer; b.accel = a.accel; b.brake = a.brake; b.drift = a.drift; b.item = a.item; return b; }
@@ -106,6 +108,8 @@ function kartStep(k, dt) {
   if (k.starT > 0) target *= 1.1;
   if (k.boostT > 0) target = Math.max(target, top * 1.36 * k.boostK);
   const canDrive = !spin && k.stallT <= 0 && Race.state === 'race' || (Race.state === 'finish' && !spin);
+  const onIce = k.grounded && k.surf === SURF.ICE;
+  const offK = k.surf >= 2 && k.surf !== SURF.ICE; // 草・砂など（氷は のぞく）
   if (canDrive && k.grounded) {
     if (inp.brake && !(inp.accel > 0 && k.drift)) {
       if (k.spd > 0.5) k.spd -= 34 * dt;
@@ -115,10 +119,10 @@ function kartStep(k, dt) {
       if (k.spd < 0) k.spd += 30 * dt;
       if (k.spd < target) {
         const f = clamp(k.spd / target, 0, 1);
-        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt);
-      } else k.spd = approach(k.spd, target, (k.surf >= 2 ? 26 : 9) * dt);
+        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt * (onIce ? ICE.acc : 1));
+      } else k.spd = approach(k.spd, target, (offK ? 26 : 9) * dt);
     } else {
-      k.spd = approach(k.spd, 0, (k.surf >= 2 ? 14 : 6) * dt);
+      k.spd = approach(k.spd, 0, (offK ? 14 : onIce ? 3 : 6) * dt);
       if (k.spd > target) k.spd = approach(k.spd, target, 20 * dt);
     }
   } else if (k.grounded) {
@@ -146,8 +150,15 @@ function kartStep(k, dt) {
     yawRate = k.st * h * Math.sign(k.spd || 1);
     if (!k.grounded) yawRate *= 0.45;
   }
+  const yaw0 = k.yaw;
   if (!spin) k.yaw -= yawRate * dt; // 右へ切る（steer > 0）と yaw が減る（右へ曲がる）
   k.yaw = angDiff(0, k.yaw);
+  // 氷：向きを変えても、前の向きの勢いが横すべりとして残る
+  if (onIce && !spin) {
+    const keep = ICE.keep * k.spd;
+    k.ix += (Math.sin(yaw0) - Math.sin(k.yaw)) * keep;
+    k.iz += (Math.cos(yaw0) - Math.cos(k.yaw)) * keep;
+  }
 
   // ---- ジャンプ・ドリフト開始 ----
   if (driftPress && k.grounded && !spin && Race.state !== 'countdown') {
@@ -165,7 +176,7 @@ function kartStep(k, dt) {
   const rx = -nfz, rz = nfx;
   k.x += (nfx * k.spd + rx * slip + k.ix) * dt;
   k.z += (nfz * k.spd + rz * slip + k.iz) * dt;
-  const dec = Math.exp(-(k.grounded ? 4 : 0.6) * dt);
+  const dec = Math.exp(-(onIce ? ICE.decay : k.grounded ? 4 : 0.6) * dt);
   k.ix *= dec; k.iz *= dec;
 
   // ---- 地面 ----
@@ -190,7 +201,7 @@ function kartStep(k, dt) {
     }
   } else {
     k.airT += dt;
-    k.vy -= KART.G * dt;
+    k.vy -= KART.G * dt * Track.grav[k.ti];
     k.y += k.vy * dt;
     if (g && k.y <= gy && k.y > gy - 2.5) {
       // 着地
@@ -216,6 +227,15 @@ function kartStep(k, dt) {
 
   // ---- 壁・飾り ----
   wallCollide(k);
+  // 回る床：乗っているあいだ、いっしょに回される
+  if (k.grounded) for (const s of Track.spins) {
+    const dx = k.x - s.x, dz = k.z - s.z;
+    if (dx * dx + dz * dz < s.R * s.R && Math.abs(k.y - s.y) < 2) {
+      const a = s.spd * dt, c = Math.cos(a), sn = Math.sin(a);
+      k.x = s.x + dx * c - dz * sn; k.z = s.z + dx * sn + dz * c;
+      k.yaw = angDiff(0, k.yaw - a * 0.5);
+    }
+  }
   // 加速板
   if (k.grounded && k.surf === SURF.DASH && k.boostT < 0.7) { k.boostT = 0.9; k.boostK = 1; if (k === Race.player) Sound.play('dash'); }
   if (k.squash < 1) k.squash = Math.min(1, k.squash + dt * 2.5);
@@ -262,11 +282,32 @@ function wallCollide(k) {
   for (const c of Track.colliders) {
     const dx = k.x - c.x, dz = k.z - c.z;
     const rr = c.r + 0.85;
-    if (dx * dx + dz * dz < rr * rr && k.y < (c.y || -99) + c.h + 50) {
+    // 高さ c.y のある物（コースの定義の物）は、その高さのまわりだけ当たる
+    if (dx * dx + dz * dz < rr * rr && (c.y === undefined ? k.y < -99 + c.h + 50 : k.y > c.y - 2 && k.y < c.y + c.h)) {
       const d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
       k.x = c.x + nx * rr; k.z = c.z + nz * rr;
       bounce(k, nx, nz, 0.5);
+    }
+  }
+  // 回る歯車の歯：歯の動きの分も はじかれる
+  if (Track.movers.length) {
+    Track.updateMovers(Race.stepN * Race.STEP);
+    for (const m of Track.movers) {
+      if (Math.abs(k.y - m.y) > 3) continue;
+      const ddx = k.x - m.x, ddz = k.z - m.z, reach = m.R + m.tooth + 1;
+      if (ddx * ddx + ddz * ddz > reach * reach) continue;
+      for (const t of m.teeth) {
+        const dx = k.x - t.x, dz = k.z - t.z, rr = m.tooth + 0.85;
+        if (dx * dx + dz * dz >= rr * rr) continue;
+        const d = Math.hypot(dx, dz) || 1, nx = dx / d, nz = dz / d;
+        k.x = t.x + nx * rr; k.z = t.z + nz * rr;
+        bounce(k, nx, nz, 0.5);
+        // 歯の速さで押される
+        const vx = -(t.z - m.z) * m.spd, vz = (t.x - m.x) * m.spd;
+        const vn = vx * nx + vz * nz;
+        if (vn > 0) { k.ix += nx * vn * 1.2; k.iz += nz * vn * 1.2; }
+      }
     }
   }
 }

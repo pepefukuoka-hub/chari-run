@@ -24,12 +24,14 @@ const Save = {
 Save.load();
 
 const Game = {
-  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results
+  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | cupEnd
   time: 0, stT: 0,
   mode: 'gp',       // gp | ta
   char: Save.data.last.char || 0,
   cls: Save.data.last.cls ?? 1,
   course: 0,
+  courseSel: 0,     // コース選びのカーソル（COURSE_LIST の番号。グランプリでは最後が「カップ」）
+  cup: null,        // カップ（4 レースの合計ポイント）：{ idx, list, pts: キャラごとの合計, gain: 前のレースの点, scored }
   sel: 0,           // メニューの選択
   msg: [],          // 画面のまん中に出す文字 {text, t, col}
   newRecord: null,
@@ -50,6 +52,7 @@ function startDemo() {
 // ほんとうのレースを始める
 function startRace() {
   Save.data.last.char = Game.char; Save.data.last.cls = Game.cls; Save.write();
+  if (Game.cup) Game.course = Game.cup.list[Game.cup.idx];
   const chars = [Game.char];
   for (let c = 0; c < CHARS.length; c++) if (c !== Game.char) chars.push(c);
   Race.setup({ mode: Game.mode, cls: Game.mode === 'ta' ? 2 : Game.cls, course: Game.course, chars, playerIndex: 0 });
@@ -84,7 +87,46 @@ const MENUS = {
     { id: 'chars', label: () => 'キャラをえらぶ' },
     { id: 'title', label: () => 'タイトルへ' },
   ],
+  cupResults: [
+    { id: 'cupnext', label: () => (Game.cup && Game.cup.idx < Game.cup.list.length - 1 ? 'つぎのレースへ' : 'カップのけっかへ') },
+    { id: 'title', label: () => 'タイトルへ' },
+  ],
+  cupEnd: [
+    { id: 'cupagain', label: () => 'もういちど カップ' },
+    { id: 'title', label: () => 'タイトルへ' },
+  ],
 };
+
+// ---------------- コース選びとカップ ----------------
+// コースの並び（COURSES の id）。グランプリでは この下に「カップ」が 1 行つく
+const COURSE_LIST = [0, 1, 2, 3];
+const CUP = { name: 'そらの カップ', list: [0, 1, 2, 3], pts: [10, 8, 6, 5, 4, 3, 2, 1] };
+function courseRows() { return Game.mode === 'gp' ? COURSE_LIST.length + 1 : COURSE_LIST.length; }
+function isCupRow(r) { return Game.mode === 'gp' && r === COURSE_LIST.length; }
+function startCup() {
+  Game.cup = { idx: 0, list: CUP.list.slice(), pts: CHARS.map(() => 0), gain: CHARS.map(() => 0), scored: -1 };
+  startRace();
+}
+// レースが終わったら カップの点を足す（1 レースに 1 回だけ）
+function scoreCup() {
+  const c = Game.cup;
+  if (!c || c.scored === c.idx) return;
+  c.scored = c.idx;
+  c.gain = CHARS.map(() => 0);
+  for (const k of Race.karts) { const p = CUP.pts[k.rank - 1] || 0; c.pts[k.charId] += p; c.gain[k.charId] = p; }
+  if (c.idx === c.list.length - 1) {
+    const r = cupStanding().indexOf(Game.char) + 1;
+    if (!Save.data.cup) Save.data.cup = {};
+    const b = Save.data.cup[Game.cls];
+    if (!b || r < b) { Save.data.cup[Game.cls] = r; Save.write(); }
+  }
+}
+// カップの順位（キャラの番号の並び。点が同じなら 最後のレースの順位が上の方）
+function cupStanding() {
+  const c = Game.cup, last = {};
+  for (const k of Race.karts) last[k.charId] = k.rank;
+  return Race.karts.map((k) => k.charId).sort((a, b) => (c.pts[b] - c.pts[a]) || ((last[a] || 9) - (last[b] || 9)));
+}
 // 上下・決定・タップ。決めた項目の id を返す
 function menuInput(items) {
   const n = items.length;
@@ -127,9 +169,22 @@ function update(dt) {
     if (ok) { Sound.play('select'); setState('course'); }
     if (Input.backP) { setState('chars'); Game.sel = Game.char; }
   } else if (S === 'course') {
+    const n = courseRows();
+    let c = Math.min(Game.courseSel, n - 1);
+    if (Input.upP) c = (c + n - 1) % n;
+    if (Input.downP) c = (c + 1) % n;
     let ok = Input.okP;
-    if (Input.tapP) for (const r of menuRects) if (hitRect(r)) ok = true;
-    if (ok) { Sound.play('select'); startRace(); }
+    if (Input.tapP) for (const r of menuRects) if (r.i >= 0 && hitRect(r)) { if (r.i === c) ok = true; else c = r.i; }
+    if (c !== Game.courseSel) { Game.courseSel = c; Game.selT = 0; Sound.play('cursor'); }
+    // カーソルが止まったら、そのコースを うしろに出す（作りなおしは少し重いので すぐにはしない）
+    Game.selT = (Game.selT || 0) + dt;
+    const want = isCupRow(c) ? CUP.list[0] : COURSE_LIST[c];
+    if (Game.selT > 0.35 && Course.id !== want) { Game.course = want; startDemo(); }
+    if (ok) {
+      Sound.play('select');
+      if (isCupRow(c)) startCup();
+      else { Game.cup = null; Game.course = COURSE_LIST[c]; startRace(); }
+    }
     if (Input.backP) { setState(Game.mode === 'gp' ? 'class' : 'chars'); Game.sel = Game.char; }
   } else if (S === 'intro') {
     if ((Input.okP || Input.tapP || Input.driftP) && Game.stT > 0.3) Game.stT = 9;
@@ -151,15 +206,24 @@ function update(dt) {
     else if (id === 'retry') startRace();
     else if (id === 'quit') goTitle();
   } else if (S === 'results') {
+    if (Game.cup) scoreCup();
     if (Game.stT < 0.8) return;
-    const id = menuInput(MENUS.results);
+    const id = menuInput(Game.cup ? MENUS.cupResults : MENUS.results);
     if (id === 'retry') startRace();
     else if (id === 'chars') { setState('chars'); Game.sel = Game.char; startDemo(); }
+    else if (id === 'title') goTitle();
+    else if (id === 'cupnext') {
+      if (Game.cup.idx < Game.cup.list.length - 1) { Game.cup.idx++; startRace(); } else setState('cupEnd');
+    }
+  } else if (S === 'cupEnd') {
+    if (Game.stT < 0.8) return;
+    const id = menuInput(MENUS.cupEnd);
+    if (id === 'cupagain') startCup();
     else if (id === 'title') goTitle();
   }
 }
 function hitRect(r) { return Input.tapX >= r.x && Input.tapX <= r.x + r.w && Input.tapY >= r.y && Input.tapY <= r.y + r.h; }
-function goTitle() { setState('title'); startDemo(); }
+function goTitle() { Game.cup = null; setState('title'); startDemo(); }
 
 function updateChars() {
   const n = CHARS.length, cols = 4;
@@ -214,7 +278,7 @@ function updateCamera(dt) {
     Cam.snapNext = false;
     return;
   }
-  if (K && (S === 'race' || S === 'pause' || S === 'results')) { if (S !== 'pause') camFollow(K, dt, kartPos(K)); return; }
+  if (K && (S === 'race' || S === 'pause' || S === 'results' || S === 'cupEnd')) { if (S !== 'pause') camFollow(K, dt, kartPos(K)); return; }
   // タイトル：先頭あたりのカートを順に追う
   Game.demoT += dt;
   if (Game.demoT > 9) { Game.demoT = 0; Game.demoK = (Game.demoK + 3) % Race.karts.length; Cam.snapNext = true; }
@@ -382,7 +446,7 @@ const miniMap = {
     // スタートの線
     const [sx, sy] = this.map(Track.px[0], Track.pz[0]);
     c.fillStyle = '#2a2a38'; c.fillRect(sx - 5, sy - 1.5, 10, 3);
-    this.cv = cv; this.size = size;
+    this.cv = cv; this.size = size; this.course = Course.id;
   },
   // ワールド → 地図（北が上。x は反対向き）
   map(x, z) { return [-x * this.sc + this.ox, -z * this.sc + this.oy]; },
@@ -407,7 +471,7 @@ function drawHud() {
     hud.globalAlpha = k;
     panel(W / 2 - 170, H * 0.18, 340, 64, 20, 'rgba(255,255,255,.9)', '#ffd166');
     txt(Course.def.name, W / 2, H * 0.18 + 24, fs * 1.2, '#22305a', 'center', null);
-    txt(Race.mode === 'ta' ? 'タイムアタック' : Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
+    txt(Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
     hud.globalAlpha = 1;
     drawRaceHud(W, H, fs, small, true);
   } else if (S === 'race' || S === 'pause') {
@@ -418,6 +482,7 @@ function drawHud() {
       drawMenu(MENUS.pause, W / 2, H * 0.32, Math.min(300, W * 0.6), fs);
     }
   } else if (S === 'results') drawResults(W, H, fs, small);
+  else if (S === 'cupEnd') drawCupEnd(W, H, fs, small);
 }
 
 function drawTitle(W, H, fs, small) {
@@ -504,15 +569,86 @@ function drawClass(W, H, fs, small) {
 function drawCourseSel(W, H, fs, small) {
   const S = Input.safe;
   txt('コースをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
-  const bw = Math.min(420, W * 0.66), bh = small ? 74 : 92, x = W / 2 - bw / 2, y = H * 0.36;
-  panel(x, y, bw, bh, 18, 'rgba(255,209,102,.95)', '#fff');
-  txt('そよかぜサーキット', x + 18, y + 26, fs * 1.1, '#22305a', 'left', null);
-  const sc = Save.course(0);
-  txt(Game.mode === 'ta' ? 'ベスト ' + fmtTime(sc.taTotal) + '　ラップ ' + fmtTime(sc.taLap) : '草原と風車の空島。落ちたら雲海！', x + 18, y + bh - 24, fs * 0.72, '#55628a', 'left', null);
+  const n = courseRows(), cur = Math.min(Game.courseSel, n - 1);
+  const top = S.t + (small ? 46 : 60), bh = Math.min(small ? 44 : 58, (H - S.b - top - 10) / n - 6);
+  const lw = Math.min(360, (W - S.l - S.r) * 0.46), lx = Math.max(S.l + 12, W / 2 - lw - 10);
   menuRects.length = 0;
-  menuRects.push({ x, y, w: bw, h: bh, i: 0 });
-  txt('つぎのコースは じゅんび中…', W / 2, y + bh + 26, fs * 0.7, '#fff', 'center');
+  for (let r = 0; r < n; r++) {
+    const y = top + r * (bh + 6), on = r === cur, cup = isCupRow(r);
+    panel(lx, y, lw, bh, 14, on ? 'rgba(255,209,102,.95)' : cup ? 'rgba(120,60,140,.6)' : 'rgba(30,50,100,.55)', on ? '#fff' : 'rgba(255,255,255,.4)');
+    const name = cup ? '★ ' + CUP.name + '（4コース）' : COURSES[COURSE_LIST[r]].name;
+    txtFit(name, lx + 14, y + bh / 2 + 1, fs * 0.95, lw - 24, on ? '#22305a' : '#fff', 'left', on ? null : undefined);
+    menuRects.push({ x: lx, y, w: lw, h: bh, i: r });
+  }
+  // 右：説明と コースの形
+  const px = lx + lw + 14, pw = Math.min(300, W - S.r - px - 12), py = top, ph = Math.min(n * (bh + 6) - 6, small ? 250 : 320);
+  if (pw > 120) {
+    panel(px, py, pw, ph, 16);
+    const cup = isCupRow(cur);
+    const def = COURSES[cup ? CUP.list[0] : COURSE_LIST[cur]];
+    let ty = py + 20;
+    if (cup) {
+      txtFit('4コースの合計ポイントで きそう', px + 12, ty, fs * 0.72, pw - 24, '#fff', 'left'); ty += fs * 1.1;
+      txtFit('1い 10てん・2い 8てん・3い 6てん…', px + 12, ty, fs * 0.65, pw - 24, '#e8f0ff', 'left'); ty += fs * 1.0;
+      const b = Save.data.cup && Save.data.cup[Game.cls];
+      if (b) { txt('さいこう ' + b + 'い（' + CLASSES[Game.cls].name + '）', px + 12, ty, fs * 0.65, '#ffd166', 'left'); ty += fs * 1.0; }
+      CUP.list.forEach((id, k) => { txtFit((k + 1) + '. ' + COURSES[id].name, px + 12, ty, fs * 0.65, pw - 24, '#fff', 'left'); ty += fs * 0.95; });
+    } else {
+      txtFit(def.short || '', px + 12, ty, fs * 0.68, pw - 24, '#fff', 'left'); ty += fs * 1.1;
+      const sc = Save.course(def.id);
+      const rec = Game.mode === 'ta' ? 'ベスト ' + fmtTime(sc.taTotal) + '　ラップ ' + fmtTime(sc.taLap) : (sc.gp[Game.cls] ? 'さいこう ' + sc.gp[Game.cls] + 'い' : '');
+      if (rec) { txtFit(rec, px + 12, ty, fs * 0.65, pw - 24, '#ffd166', 'left'); ty += fs * 1.0; }
+      // 制御点をつないだ形（北が上）
+      const ms = Math.min(pw - 24, py + ph - ty - 10);
+      if (ms > 40) drawCourseShape(def, px + pw / 2 - ms / 2, ty, ms);
+    }
+  }
+  txt(Input.touchMode ? 'もういちど タップで けってい' : '↑↓ でえらぶ　Enter / X でけってい', W / 2, H - S.b - 14, fs * 0.65, '#fff', 'center');
   backBtn(W, H);
+}
+// コースの形の小さな絵（制御点をなめらかにつなぐ。北が上）
+function drawCourseShape(def, x, y, size) {
+  const P = def.pts.map((p) => [-p[0], -p[2]]);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const [a, b] of P) { x0 = Math.min(x0, a); x1 = Math.max(x1, a); y0 = Math.min(y0, b); y1 = Math.max(y1, b); }
+  const sc = (size - 12) / Math.max(x1 - x0, y1 - y0), ox = x + 6 + ((size - 12) - (x1 - x0) * sc) / 2, oy = y + 6 + ((size - 12) - (y1 - y0) * sc) / 2;
+  const m = (p) => [ox + (p[0] - x0) * sc, oy + (p[1] - y0) * sc];
+  hud.beginPath();
+  const n = P.length;
+  for (let i = 0; i <= n; i++) {
+    const a = m(P[i % n]), b = m(P[(i + 1) % n]);
+    const mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    if (i === 0) hud.moveTo(mid[0], mid[1]); else hud.quadraticCurveTo(a[0], a[1], mid[0], mid[1]);
+  }
+  hud.lineJoin = 'round';
+  hud.strokeStyle = 'rgba(30,40,80,.8)'; hud.lineWidth = 7; hud.stroke();
+  hud.strokeStyle = '#f4f1ea'; hud.lineWidth = 3.5; hud.stroke();
+  const s0 = m(P[0]);
+  hud.fillStyle = '#ffd166'; hud.beginPath(); hud.arc(s0[0], s0[1], 4.5, 0, TAU); hud.fill();
+}
+
+// カップの最終けっか
+function drawCupEnd(W, H, fs, small) {
+  const S = Input.safe;
+  hud.fillStyle = 'rgba(20,30,60,.45)'; hud.fillRect(0, 0, W, H);
+  txt(CUP.name + '　けっか', W / 2, S.t + 26, fs * 1.3, '#ffd166', 'center');
+  const order = cupStanding(), c = Game.cup;
+  const pw = Math.min(420, W * 0.5), x0 = S.l + 16 + Math.max(0, (W - S.l - S.r - 32 - pw - Math.min(260, W * 0.3)) / 2);
+  const rh = small ? (H - S.t - S.b - 60) / 8 : 34, y0 = S.t + 48;
+  order.forEach((ch, i) => {
+    if (Game.stT < i * 0.1) return;
+    const y = y0 + i * rh, me = ch === Game.char;
+    panel(x0, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
+    const col = me ? '#22305a' : '#fff', st = me ? null : undefined;
+    txt((i + 1) + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, col, 'left', st);
+    hud.fillStyle = CHARS[ch].ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
+    txt(CHARS[ch].name, x0 + 78, y + rh / 2 - 1, fs * 0.85, col, 'left', st);
+    txt(c.pts[ch] + 'てん', x0 + pw - 12, y + rh / 2 - 1, fs * 0.85, col, 'right', st);
+  });
+  const r = order.indexOf(Game.char) + 1;
+  const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
+  txt(r === 1 ? 'カップ ゆうしょう！' : r <= 3 ? r + 'い！ ひょうしょうだい！' : r + 'い　つぎは ゆうしょう！', mx, S.t + 70, fs * 1.0, '#fff', 'center');
+  drawMenu(MENUS.cupEnd, mx, S.t + 110, Math.min(240, W * 0.28), fs * 0.85);
 }
 
 function drawRaceHud(W, H, fs, small, intro) {
@@ -549,7 +685,7 @@ function drawRaceHud(W, H, fs, small, intro) {
   }
   // ミニマップ
   const ms = small ? 112 : 160;
-  if (!miniMap.cv || miniMap.size !== ms) miniMap.build(ms);
+  if (!miniMap.cv || miniMap.size !== ms || miniMap.course !== Course.id) miniMap.build(ms);
   const mx = W - S.r - pad - ms, my = Race.mode !== 'ta' ? T0 + (small ? 48 : 74) : T0;
   hud.globalAlpha = 0.9;
   hud.drawImage(miniMap.cv, mx, my, ms, ms);
@@ -655,13 +791,15 @@ function drawResults(W, H, fs, small) {
     txt(k.rank + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, c, 'left', st);
     hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
     txt(k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
-    txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), x0 + pw - 12, y + rh / 2 - 1, fs * 0.85, c, 'right', st);
+    txt(k.estimated ? '--:--.--' : fmtTime(k.finishT), x0 + pw - 12 - (Game.cup ? fs * 4.6 : 0), y + rh / 2 - 1, fs * 0.85, c, 'right', st);
+    if (Game.cup) txt('+' + Game.cup.gain[k.charId] + '　' + Game.cup.pts[k.charId], x0 + pw - 12, y + rh / 2 - 1, fs * 0.8, me ? '#b0662a' : '#ffd166', 'right', st);
   });
   const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
   const msg = P.rank === 1 ? 'やったね！ 1い！' : P.rank <= 3 ? P.rank + 'い！ ひょうしょうだい！' : 'つぎは もっと上へ！';
   txt(msg, mx, S.t + 70, fs * 1.0, '#fff', 'center');
   if (Game.newRecord && Game.time % 1 < 0.7) txt('じこベスト！', mx, S.t + 100, fs * 0.9, '#ff8a7a', 'center');
-  drawMenu(MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
+  if (Game.cup) txt(CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　ごうけい ' + Game.cup.pts[Game.char] + 'てん', mx, S.t + 44, fs * 0.7, '#ffd166', 'center');
+  drawMenu(Game.cup ? MENUS.cupResults : MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
 }
 
 // ---------------- メインループ ----------------
@@ -688,7 +826,7 @@ function stepFrame(dt) {
   if (Race.player && Race.player.ctrl.poll) Race.player.ctrl.poll();
   update(dt);
   const S = Game.state;
-  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'chars' || S === 'class' || S === 'course';
+  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'cupEnd' || S === 'chars' || S === 'class' || S === 'course';
   if (run && Race.state !== 'idle') Race.update(dt);
   // タイトルの背景のレースは、終わったらやり直す
   if ((S === 'title' || S === 'settings' || S === 'chars' || S === 'class' || S === 'course') && Race.mode === 'demo' && Race.raceT > 200) startDemo();
@@ -715,7 +853,8 @@ function boot() {
   startDemo();
   window.KART = {
     Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, Engine, CHARS, CLASSES, Save, Items, debug,
-    simulate, startRace, startDemo, goTitle, setState, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
+    simulate, startRace, startDemo, goTitle, setState, startCup, COURSES, COURSE_LIST, setupAI,
+    renderOnly() { render(); drawHud(); }, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）
     step(sec) { const n = Math.round(sec / (1 / 60)); for (let i = 0; i < n; i++) stepFrame(1 / 60); render(); drawHud(); clearPressed(); },
   };
