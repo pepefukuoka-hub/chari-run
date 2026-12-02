@@ -1,1 +1,1 @@
-{"description":"ころんの空島アドベンチャー（ブラウザ3Dアクション）","name":"koron-sky","private":true,"scripts":{"build":"node build.mjs"},"version":"0.1.0"}
+{"description": "ブラウザで遊べる 3D ゲーム集（ころんの空島アドベンチャー／カートレース）", "name": "koron-sky", "private": true, "scripts": {"build": "node build.mjs"}, "version": "0.1.0"}

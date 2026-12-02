@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#5fb4ec">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>ころんのゲームばこ</title>
+<style>
+/* えらぶ画面：どちらのゲームで遊ぶかを選ぶだけ。3D は使わないので軽い */
+:root { --ink: #22305a; --sky1: #5fb4ec; --sky2: #bfe6ff; }
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body {
+  font-family: "Hiragino Maru Gothic ProN", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif;
+  color: var(--ink);
+  background: linear-gradient(180deg, var(--sky1) 0%, var(--sky2) 70%, #fff6e0 100%);
+  min-height: 100vh;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  display: flex; flex-direction: column; align-items: center;
+  -webkit-user-select: none; user-select: none;
+}
+h1 {
+  margin: 8px 0 14px; font-size: clamp(26px, 5vw, 44px); line-height: 1.1; color: #fff;
+  text-shadow: 0 3px 0 #22305a, 0 0 12px rgba(34, 48, 90, .35); letter-spacing: .04em; text-align: center;
+}
+.games { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 16px; width: min(100%, 900px); }
+a.card {
+  display: flex; flex-direction: column; text-decoration: none; color: var(--ink);
+  background: #fffdf6; border-radius: 22px; overflow: hidden;
+  box-shadow: 0 6px 0 rgba(34, 48, 90, .25), 0 10px 26px rgba(34, 48, 90, .25);
+  border: 3px solid #fff; transition: transform .12s ease;
+}
+a.card:active { transform: translateY(3px) scale(.99); }
+a.card:focus-visible { outline: 4px solid #ffd166; outline-offset: 3px; }
+.pic { height: clamp(120px, 26vh, 200px); position: relative; }
+.pic svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.txt { padding: 12px 16px 16px; }
+.txt b { display: block; font-size: 21px; margin-bottom: 4px; }
+.txt span { font-size: 14px; color: #55628a; line-height: 1.5; }
+.go { margin-top: 10px; display: inline-block; background: #ffd166; border-radius: 999px; padding: 8px 18px; font-weight: bold; font-size: 15px; box-shadow: 0 3px 0 #d9a53a; }
+.kart .go { background: #ff8a7a; box-shadow: 0 3px 0 #d0604f; color: #fff; }
+.note { margin-top: 14px; font-size: 13px; color: #55628a; text-align: center; }
+@media (orientation: landscape) and (max-height: 500px) {
+  h1 { margin: 2px 0 8px; font-size: 24px; }
+  .games { grid-template-columns: 1fr 1fr; }
+  .pic { height: 34vh; }
+  .txt { padding: 8px 12px 10px; }
+  .txt span { font-size: 12px; }
+  .go { margin-top: 6px; padding: 6px 14px; }
+  .note { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { a.card { transition: none; } }
+</style>
+</head>
+<body>
+<h1>ころんの ゲームばこ</h1>
+<div class="games">
+  <a class="card koron" href="./koron/">
+    <div class="pic">
+      <svg viewBox="0 0 400 200" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <rect width="400" height="200" fill="#8fd0ff"/>
+        <ellipse cx="80" cy="40" rx="40" ry="14" fill="#fff" opacity=".8"/>
+        <ellipse cx="320" cy="30" rx="50" ry="16" fill="#fff" opacity=".8"/>
+        <ellipse cx="200" cy="150" rx="170" ry="40" fill="#5aa645"/>
+        <ellipse cx="200" cy="138" rx="170" ry="34" fill="#7cc95a"/>
+        <path d="M60 170 Q200 230 340 170 L300 175 Q200 215 100 175 Z" fill="#8f6444"/>
+        <rect x="262" y="40" width="22" height="92" fill="#b9b3c4"/>
+        <rect x="256" y="34" width="34" height="10" fill="#8d879a"/>
+        <circle cx="150" cy="112" r="26" fill="#ffa94d"/>
+        <circle cx="132" cy="90" r="9" fill="#ffa94d"/><circle cx="168" cy="90" r="9" fill="#ffa94d"/>
+        <ellipse cx="141" cy="110" rx="3.5" ry="5" fill="#2a1c18"/><ellipse cx="159" cy="110" rx="3.5" ry="5" fill="#2a1c18"/>
+        <path d="M126 124 Q150 134 174 124" stroke="#2bb3a3" stroke-width="7" fill="none" stroke-linecap="round"/>
+        <path d="M210 70 l10 18 l-10 18 l-10 -18 z" fill="#9cfff0" stroke="#22305a" stroke-width="2"/>
+      </svg>
+    </div>
+    <div class="txt">
+      <b>ころんの空島アドベンチャー</b>
+      <span>空の島を走って跳んで、ひかりの種を集める 3D アクション。3つのステージとボス、きせかえ。</span><br>
+      <span class="go">あそぶ</span>
+    </div>
+  </a>
+  <a class="card kart" href="./kart/">
+    <div class="pic">
+      <svg viewBox="0 0 400 200" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <rect width="400" height="200" fill="#ffd9a0"/>
+        <circle cx="330" cy="50" r="28" fill="#fff1c4"/>
+        <path d="M0 120 Q100 80 200 120 T400 110 L400 200 L0 200 Z" fill="#8fd18a"/>
+        <path d="M-10 200 Q120 120 220 150 T420 120 L420 160 Q300 170 220 190 T-10 240 Z" fill="#6a6f86"/>
+        <path d="M-10 214 Q120 134 220 164 T420 134" stroke="#fff" stroke-width="3" stroke-dasharray="14 12" fill="none"/>
+        <rect x="140" y="112" width="90" height="34" rx="12" fill="#ff6b5e"/>
+        <rect x="160" y="96" width="44" height="22" rx="8" fill="#ff8a7a"/>
+        <circle cx="182" cy="92" r="16" fill="#ffa94d"/>
+        <circle cx="171" cy="78" r="6" fill="#ffa94d"/><circle cx="193" cy="78" r="6" fill="#ffa94d"/>
+        <circle cx="158" cy="150" r="13" fill="#2a2a38"/><circle cx="214" cy="150" r="13" fill="#2a2a38"/>
+        <circle cx="158" cy="150" r="5" fill="#c9c9d6"/><circle cx="214" cy="150" r="5" fill="#c9c9d6"/>
+        <path d="M100 120 h28 M92 132 h34 M104 144 h22" stroke="#fff" stroke-width="4" stroke-linecap="round" opacity=".8"/>
+        <path d="M30 60 h20 v20 h-20 z M50 60 h20 v20 h-20 z" fill="#22305a" opacity=".85"/>
+        <path d="M50 60 h20 v20 h-20 z M30 80 h20 v20 h-20 z" fill="#fff"/>
+      </svg>
+    </div>
+    <div class="txt">
+      <b>ころんの そらカート</b>
+      <span>空島のコースを走る 3D カートレース。ドリフトで加速、アイテムでライバルとバトル。</span><br>
+      <span class="go">あそぶ</span>
+    </div>
+  </a>
+</div>
+<p class="note">どちらも、えらんだゲームだけを読みこむので、もう片方は動きに影響しません。スマホは横向きがおすすめです。</p>
+</body>
+</html>
