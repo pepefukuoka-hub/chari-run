@@ -4,7 +4,7 @@
 // 外から合図する口：Race.setup(opts) で用意 → Race.startCountdown() でカウントダウン開始（通信対戦では両方が同じ時刻に呼ぶ）
 const Race = {
   STEP: 1 / 60,
-  mode: 'gp',            // gp（CPU とレース）| ta（タイムアタック：ひとり）| demo（タイトルの背景）
+  mode: 'gp',            // gp（CPU とレース）| ta（タイムアタック：ひとり）| demo（タイトルの背景）| battle（アリーナでバトル。82_battle.js）
   cls: CLASSES[1],
   laps: 3,
   karts: [], player: null,
@@ -21,7 +21,7 @@ const Race = {
   events: [],            // 画面に出すできごと（ラップ・ファイナルラップ など）。90_game.js が読む
   doneT: 0,
 
-  // opts: { mode, cls, course, chars: [自分のキャラ, ...CPU], seed, playerIndex }
+  // opts: { mode, cls, course, chars: [自分のキャラ, ...CPU], seed, playerIndex, rule（バトルのルール 0/1） }
   // 通信対戦：opts.net = { humans: 人の数 H, me: 自分の番号 }。chars の 0〜H-1 が人（netController で動く）、のこりが CPU
   setup(opts) {
     this.mode = opts.mode || 'gp';
@@ -64,6 +64,7 @@ const Race = {
       k.human = human ? c : -1;
       if (!isP && !human) setupAI(k, this.rng, this.cls);
       if (isP) this.player = k;
+      if (this.mode === 'battle') { Battle.place(k, slot, n); this.karts.push(k); continue; }
       const back = 7 + slot * 4.2, side = (slot % 2 ? 1 : -1) * 2.6;
       const i = Track.wrap(-Math.round(back / Track.step));
       const p = Track.pointAt(i, side);
@@ -75,6 +76,7 @@ const Race = {
     }
     if (pIdx < 0 && !H) this.player = null;
     if (this.mode === 'ta' && this.player) { this.player.item = 'dash'; this.player.itemN = 3; }
+    if (this.mode === 'battle') Battle.init(opts);
     this.state = 'ready';
     this.cdT = 3; this.raceT = 0; this.stepN = 0; this.acc = 0; this.doneT = 0;
     Cam.snapNext = true;
@@ -119,6 +121,8 @@ const Race = {
       }
       return;
     }
+    // バトル：周回のかわりに ルールで進める（82_battle.js）
+    if (this.mode === 'battle') { Battle.step(dt); return; }
     if (this.state === 'race' || this.state === 'finish') this.raceT += dt;
     for (const k of this.karts) k.ctrl.fill(k, dt);
     for (const k of this.karts) kartStep(k, dt);
@@ -283,6 +287,7 @@ Object.assign(Race, {
       karts: K.map(snapKart),
       items: Items.list.map((it) => Object.assign({}, it, { owner: it.owner ? it.owner.id : -1, target: it.target ? it.target.id : -1 })),
       boxes: Track.boxes.map((b) => [b.gone, b.t]),
+      battle: this.mode === 'battle' ? Battle.save() : null,
     };
   },
   // 保存した状態にもどす（カートの物は 作りなおさず 中身だけ入れかえる。描くための前の位置もそろう）
@@ -295,6 +300,7 @@ Object.assign(Race, {
     Items.list.length = 0;
     for (const o of s.items) Items.list.push(Object.assign({}, o, { owner: K[o.owner] || null, target: o.target >= 0 ? K[o.target] : null }));
     s.boxes.forEach((b, i) => { if (Track.boxes[i]) { Track.boxes[i].gone = b[0]; Track.boxes[i].t = b[1]; } });
+    if (s.battle) Battle.load(s.battle);
   },
   // 状態のハッシュ（ずれの検出用。小数はビットのまま混ぜる）
   hashOf(s) {
@@ -308,6 +314,11 @@ Object.assign(Race, {
     mix(s.items.length);
     for (const it of s.items) { mix(it.x); mix(it.y); mix(it.z); mix(it.life); }
     for (const b of s.boxes) mix(b[0]);
+    // バトル：ふうせん・かけら・脱落と、とび散った かけら
+    if (s.battle) {
+      for (const k of s.karts) { mix(k.bal); mix(k.kira); mix(k.bOut); }
+      Battle.hashVals(s.battle, mix);
+    }
     return h >>> 0;
   },
 });

@@ -3594,6 +3594,584 @@ COURSES[0].decor = function (g, T0) {
   };
 }
 
+// ===== 46_arena.js =====
+// バトル用のアリーナ（周回のない、閉じた広場）のしくみ
+//
+// アリーナは「床の部品」を ならべて作る（2.5D：ある場所の高さは いちばん高い部品の高さ。部品のない所は雲海へ落ちる）
+//   { k: 'sec', x, z, r0, r1, a0, a1, y }        円・輪・おうぎ形（a0〜a1 はラジアン。atan2(dz, dx) の向き。書かないと 一周）
+//   { k: 'rect', x, z, hw, hd, y }               四角（hw: x の半分のはば、hd: z の半分のはば）
+//   { k: 'ramp', x, z, hw, hd, y0, y1, dir }     坂（dir: 'x+' | 'x-' | 'z+' | 'z-' の向きへ y0 から y1 まで のぼる）
+//   rect / ramp は rot（ラジアン）で 回せる（ローカルの z 軸が ワールドの (-sin rot, cos rot) を向く）
+//   どれにも： ice: 1（凍った床）、dash: 1（加速板）、c: 色の組（'a' 床 / 'b' 高台 / 'c' 橋・小島）、b: 横の壁の下の高さ
+// 高い部品のふち（下と 0.9 m より差がある所）には、下から のぼれない「見えない かべ」（当たる物）を自動で置く。上からは落ちられる
+//
+// コースのしくみ（40_track.js / 42_course.js）を そのまま使うため、つぎのように つなぐ：
+//   - Track の中心線は「安全な輪」（def.loop の円）。雲海に落ちたカートは ふうせんどりが この輪の上へ もどす
+//   - Track.ground / Track.terH は アリーナのときだけ 部品から高さを出す（下のラッパー）
+//   - 道路のメッシュは作らず、島の地面のかわりに 部品のメッシュを作る
+// 定義（46_arena1〜3.js）は defineArena({...}) で登録する。id は 10 から（レースのコースとは別の一覧 ARENA_LIST）
+const ARENA_LIST = [];
+const ARENA_PAL = {
+  floorA: 0xf3e6c8, floorB: 0xe8d4ae, platA: 0xa8dcf0, platB: 0x8cc8e6, bridgeA: 0xd8b68a, bridgeB: 0xc9a274,
+  rampA: 0xffd166, rampB: 0xff8a5a, side: 0xd2b48c, sideDk: 0xa88462, rim: 0xfff8ea,
+  rock: 0xb08a66, rockDk: 0x7d6150, ice: 0xd2f0ff, iceB: 0xbfe4f8, dashA: 0xff9a3a, dashB: 0xffd166,
+  fence: 0xfff4e0, fenceDk: 0x4fa8e6, stand: 0xffffff,
+};
+
+function defineArena(def) {
+  def.arena = true;
+  def.laps = 0;
+  def.noPillars = true;
+  for (const p of def.pieces) arenaPrep(p);
+  // 安全な輪（中心線）：高さは 部品から
+  const L = def.loop, n = 20, pts = [];
+  for (let k = 0; k < n; k++) {
+    const a = k * TAU / n, x = L.x + Math.cos(a) * L.r, z = L.z + Math.sin(a) * L.r;
+    const y = arenaHeightIn(def.pieces, x, z);
+    pts.push([x, y === null ? 0 : y, z, k === 0 ? { w: 6, bk: 0, wl: 0, wr: 0, m: 0 } : undefined]);
+  }
+  def.pts = pts;
+  ARENA_LIST.push(def.id);
+  return defineCourse(def);
+}
+
+// 部品の下ごしらえ（坂の向き・面の向き）
+function arenaPrep(p) {
+  if (p.k === 'sec') {
+    p.r0 = p.r0 || 0;
+    if (p.a0 === undefined) { p.a0 = 0; p.a1 = TAU; }
+    p.full = p.a1 - p.a0 >= TAU - 1e-6;
+    p.n = [0, 1, 0];
+  } else {
+    p.rc = Math.cos(p.rot || 0); p.rs = Math.sin(p.rot || 0);
+    if (p.k === 'ramp') {
+      p.ax = p.dir[0]; p.s = p.dir[1] === '+' ? 1 : -1;
+      const len = (p.ax === 'x' ? p.hw : p.hd) * 2, g = (p.y1 - p.y0) / len * p.s;
+      const lx = p.ax === 'x' ? -g : 0, lz = p.ax === 'z' ? -g : 0, l = Math.hypot(lx, 1, lz);
+      p.n = [(lx * p.rc - lz * p.rs) / l, 1 / l, (lx * p.rs + lz * p.rc) / l];
+    } else p.n = [0, 1, 0];
+  }
+  if (p.y === undefined) p.y = Math.max(p.y0, p.y1);
+}
+
+// 部品 p の (x, z) での高さ（外なら null）
+function arenaPieceH(p, x, z) {
+  const dx = x - p.x, dz = z - p.z;
+  if (p.k === 'sec') {
+    const r2 = dx * dx + dz * dz;
+    if (r2 > p.r1 * p.r1 || r2 < p.r0 * p.r0) return null;
+    if (!p.full) {
+      let a = Math.atan2(dz, dx) - p.a0;
+      a -= Math.floor(a / TAU) * TAU;
+      if (a > p.a1 - p.a0) return null;
+    }
+    return p.y;
+  }
+  // ローカルの座標へ（回してあるとき）
+  const lx = dx * p.rc + dz * p.rs, lz = -dx * p.rs + dz * p.rc;
+  if (lx > p.hw || lx < -p.hw || lz > p.hd || lz < -p.hd) return null;
+  if (p.k === 'rect') return p.y;
+  const u = p.ax === 'x' ? lx / p.hw : lz / p.hd; // -1〜1
+  return p.y0 + (p.y1 - p.y0) * (u * p.s + 1) / 2;
+}
+// いちばん高い部品（なければ null）。結果は 使いまわしの入れ物 _atop に入る
+const _atop = { y: 0, p: null };
+function arenaTopIn(P, x, z) {
+  let best = -Infinity, bp = null;
+  for (let i = 0; i < P.length; i++) {
+    const h = arenaPieceH(P[i], x, z);
+    if (h !== null && h > best) { best = h; bp = P[i]; }
+  }
+  if (!bp) return null;
+  _atop.y = best; _atop.p = bp;
+  return _atop;
+}
+function arenaHeightIn(P, x, z) { const t = arenaTopIn(P, x, z); return t ? t.y : null; }
+function arenaTop(x, z) { return arenaTopIn(Track.def.pieces, x, z); }
+function arenaH(x, z) { return arenaHeightIn(Track.def.pieces, x, z); }
+
+// 地面の問い合わせ（Track.ground と同じ形で返す）
+function arenaGround(x, z, out) {
+  const t = arenaTop(x, z);
+  if (!t) return null;
+  const p = t.p;
+  out.y = t.y;
+  out.surf = p.dash ? SURF.DASH : p.ice ? SURF.ICE : SURF.ROAD;
+  out.ramp = null; out.onRoad = true; out.d = 0;
+  let i = Track.nearest(x, z, null, 3);
+  if (i < 0) i = Track.nearestBrute(x, z);
+  out.i = i;
+  out.nx = p.n[0]; out.ny = p.n[1]; out.nz = p.n[2];
+  return out;
+}
+
+// 部品のふちを step m おきにたどる：fn(x, z, 外向きの nx, nz, ふちの長さ方向の点の番号)
+function arenaPerim(p, step, fn) {
+  if (p.k === 'sec') {
+    const arc = (r, sgn) => {
+      const n = Math.max(2, Math.ceil((p.a1 - p.a0) * r / step));
+      for (let k = 0; k <= n; k++) { const a = p.a0 + (p.a1 - p.a0) * k / n, c = Math.cos(a), s = Math.sin(a); fn(p.x + c * r, p.z + s * r, c * sgn, s * sgn, k); }
+    };
+    arc(p.r1, 1);
+    if (p.r0 > 0.5) arc(p.r0, -1);
+    if (!p.full) {
+      for (const [a, sgn] of [[p.a0, -1], [p.a1, 1]]) {
+        const c = Math.cos(a), s = Math.sin(a), nx = -s * sgn, nz = c * sgn;
+        const n = Math.max(1, Math.ceil((p.r1 - p.r0) / step));
+        for (let k = 0; k <= n; k++) { const r = p.r0 + (p.r1 - p.r0) * k / n; fn(p.x + c * r, p.z + s * r, nx, nz, k); }
+      }
+    }
+    return;
+  }
+  // ローカルで 4 つの辺をたどり、ワールドへ回す
+  const c = p.rc, s = p.rs;
+  const side = (x0, z0, x1, z1, nx, nz) => {
+    const n = Math.max(1, Math.ceil(Math.hypot(x1 - x0, z1 - z0) / step));
+    const wnx = nx * c - nz * s, wnz = nx * s + nz * c;
+    for (let k = 0; k <= n; k++) {
+      const lx = lerp(x0, x1, k / n), lz = lerp(z0, z1, k / n);
+      fn(p.x + lx * c - lz * s, p.z + lx * s + lz * c, wnx, wnz, k);
+    }
+  };
+  const x0 = -p.hw, x1 = p.hw, z0 = -p.hd, z1 = p.hd;
+  side(x0, z0, x1, z0, 0, -1); side(x0, z1, x1, z1, 0, 1); side(x0, z0, x0, z1, -1, 0); side(x1, z0, x1, z1, 1, 0);
+}
+
+// ---- アリーナを作り終えたら：くじ箱・かべ・さく・落ちる高さ・道しるべ ----
+const Arena = {
+  nav: null,       // CPU の道しるべ（66_battle_ai.js）
+  fences: [],      // さく（見た目用の点）
+  stand: null,     // 脱落したカートの おうえん席
+  finish(def) {
+    const P = def.pieces;
+    // 落ちる高さ：いちばん低い床から
+    let lo = Infinity, hi = -Infinity;
+    for (const p of P) { lo = Math.min(lo, p.k === 'ramp' ? Math.min(p.y0, p.y1) : p.y); hi = Math.max(hi, p.y); }
+    Track.minY = lo;
+    def.hiY = hi;
+    // くじ箱
+    Track.boxes = [];
+    for (const [x, z] of def.boxAt || []) {
+      const y = arenaHeightIn(P, x, z) ?? 0;
+      Track.boxes.push({ x, y: y + 1.1, z, i: Track.nearestBrute(x, z), t: 0, gone: 0, spin: Track.boxes.length });
+    }
+    // 高い部品のふち：下から のぼれない かべ（当たる物）
+    const C = Track.colliders;
+    for (const p of P) {
+      arenaPerim(p, 1.15, (x, z, nx, nz) => {
+        const top = arenaPieceH(p, x - nx * 0.05, z - nz * 0.05);
+        if (top === null) return;
+        const qx = x + nx * 1.0, qz = z + nz * 1.0;
+        const lower = arenaHeightIn(P, qx, qz);
+        if (lower === null || top - lower < 0.9) return;
+        // 同じ所に もう かべがあれば 足さない
+        for (let i = C.length - 1; i >= 0 && i > C.length - 40; i--) if (C[i].kind === 'wall' && (C[i].x - qx) ** 2 + (C[i].z - qz) ** 2 < 0.36) return;
+        C.push({ x: qx, z: qz, y: lower, r: 0.95, h: top - lower - 0.25, kind: 'wall', i: -1 });
+      });
+    }
+    // さく（弧 {x, z, r, a0, a1} か 線 {x0, z0, x1, z1}）：くいを 1.3 m おきに
+    this.fences = [];
+    for (const f of def.fences || []) {
+      const pts = [];
+      if (f.r !== undefined) {
+        const n = Math.max(2, Math.ceil((f.a1 - f.a0) * f.r / 1.3));
+        for (let k = 0; k <= n; k++) { const a = f.a0 + (f.a1 - f.a0) * k / n; pts.push([f.x + Math.cos(a) * f.r, f.z + Math.sin(a) * f.r]); }
+      } else {
+        const n = Math.max(1, Math.ceil(Math.hypot(f.x1 - f.x0, f.z1 - f.z0) / 1.3));
+        for (let k = 0; k <= n; k++) pts.push([lerp(f.x0, f.x1, k / n), lerp(f.z0, f.z1, k / n)]);
+      }
+      const ys = pts.map(([x, z]) => arenaHeightIn(P, x, z) ?? 0);
+      pts.forEach(([x, z], k) => C.push({ x, z, y: ys[k], r: 0.45, h: 1.6, kind: 'fence', i: -1 }));
+      this.fences.push({ pts, ys });
+    }
+    // 床の上の 当たる物（木・柱など）{ x, z, r, h, kind }
+    for (const o of def.props || []) {
+      const y = arenaHeightIn(P, o.x, o.z) ?? 0;
+      C.push({ x: o.x, z: o.z, y, r: o.r || 1, h: o.h || 3, kind: o.kind || 'prop', i: -1 });
+    }
+    // おうえん席（脱落したカートを ならべる雲）
+    const s = def.stand;
+    this.stand = s ? { x: s.x, y: s.y, z: s.z, yaw: s.yaw } : { x: 0, y: hi + 8, z: 0, yaw: 0 };
+    buildArenaNav(def);
+  },
+  // 何番目の席か → [x, y, z, yaw]
+  standPos(slot) {
+    const s = this.stand, rx = -Math.cos(s.yaw), rz = Math.sin(s.yaw);
+    const d = (slot - 3.5) * 3.2;
+    return [s.x + rx * d, s.y, s.z + rz * d, s.yaw];
+  },
+  // スタートの位置：def.spawn の円の上に ならび、まん中を向く
+  spawnPos(slot, n) {
+    const S = Track.def.spawn;
+    const a = (S.a0 || 0) + slot * TAU / Math.max(n, 2);
+    const x = S.x + Math.cos(a) * S.r, z = S.z + Math.sin(a) * S.r;
+    const y = arenaH(x, z) ?? 0;
+    return [x, y, z, Math.atan2(S.x - x, S.z - z)];
+  },
+};
+
+// ---- Track / Course に アリーナを つなぐ（アリーナのときだけ 中身を入れかえる）----
+{
+  const build0 = Track.build;
+  Track.build = function (def) { build0.call(this, def); if (def.arena) Arena.finish(def); };
+  const ground0 = Track.ground;
+  Track.ground = function (x, z, yRef, out) { return this.def && this.def.arena ? arenaGround(x, z, out) : ground0.call(this, x, z, yRef, out); };
+  const terH0 = Track.terH;
+  Track.terH = function (x, z) { return this.def && this.def.arena ? arenaH(x, z) : terH0.call(this, x, z); };
+  const road0 = Course.buildRoad, ter0 = Course.buildTerrainMesh;
+  Course.buildRoad = function () { return this.def.arena ? new Geo() : road0.call(this); };
+  Course.buildTerrainMesh = function () { return this.def.arena ? buildArenaMesh(this.def) : ter0.call(this); };
+}
+
+// ---- 見た目：床・横の壁・ふち・がけの下の岩・さく・おうえん席 ----
+function buildArenaMesh(def) {
+  const g = new Geo(0.04);
+  const ap = {};
+  for (const k in ARENA_PAL) ap[k] = hex(def.apal && def.apal[k] !== undefined ? def.apal[k] : ARENA_PAL[k]);
+  const P = def.pieces, UP = [0, 1, 0];
+  const base = def.base ?? 0;
+  const colOf = (p, i, j) => {
+    if (p.dash) return (i + j) % 2 ? ap.dashA : ap.dashB;
+    if (p.ice) return (i + j) % 2 ? ap.ice : ap.iceB;
+    if (p.k === 'ramp') return i % 2 ? ap.rampA : ap.rampB;
+    const c = p.c || 'a';
+    if (c === 'b') return (i + j) % 2 ? ap.platA : ap.platB;
+    if (c === 'c') return (i + j) % 2 ? ap.bridgeA : ap.bridgeB;
+    return (i + j) % 2 ? ap.floorA : ap.floorB;
+  };
+  const lift = (p) => (p.dash || p.ice ? 0.03 : 0);
+  for (const p of P) {
+    const dy = lift(p);
+    const Y = (x, z) => (arenaPieceH(p, x, z) ?? p.y) + dy;
+    // 上の面
+    if (p.k === 'sec') {
+      const nA = Math.max(3, Math.ceil((p.a1 - p.a0) * p.r1 / 3)), nR = Math.max(1, Math.ceil((p.r1 - p.r0) / 4));
+      for (let i = 0; i < nA; i++) for (let j = 0; j < nR; j++) {
+        const a0 = p.a0 + (p.a1 - p.a0) * i / nA, a1 = p.a0 + (p.a1 - p.a0) * (i + 1) / nA;
+        const r0 = p.r0 + (p.r1 - p.r0) * j / nR, r1 = p.r0 + (p.r1 - p.r0) * (j + 1) / nR;
+        const V = (r, a) => [p.x + Math.cos(a) * r, p.y + dy, p.z + Math.sin(a) * r];
+        quad(g, V(r0, a0), V(r1, a0), V(r1, a1), V(r0, a1), colOf(p, i, j), UP);
+      }
+    } else {
+      const ramp = p.k === 'ramp';
+      const along = ramp && p.ax === 'x';
+      const nI = Math.max(1, Math.ceil(p.hw * 2 / (ramp ? (along ? 1.5 : p.hw * 2) : 4)));
+      const nJ = Math.max(1, Math.ceil(p.hd * 2 / (ramp ? (!along ? 1.5 : p.hd * 2) : 4)));
+      for (let i = 0; i < nI; i++) for (let j = 0; j < nJ; j++) {
+        // ローカルの座標で 区切り、ワールドへ回す
+        const x0 = -p.hw + p.hw * 2 * i / nI, x1 = -p.hw + p.hw * 2 * (i + 1) / nI;
+        const z0 = -p.hd + p.hd * 2 * j / nJ, z1 = -p.hd + p.hd * 2 * (j + 1) / nJ;
+        const e = 1e-3;
+        const V = (lx, lz) => {
+          const wx = p.x + lx * p.rc - lz * p.rs, wz = p.z + lx * p.rs + lz * p.rc;
+          const cx = clamp(lx, -p.hw + e, p.hw - e), cz = clamp(lz, -p.hd + e, p.hd - e);
+          return [wx, Y(p.x + cx * p.rc - cz * p.rs, p.z + cx * p.rs + cz * p.rc), wz];
+        };
+        quad(g, V(x0, z0), V(x1, z0), V(x1, z1), V(x0, z1), colOf(p, along ? i : j, along ? 0 : i), UP);
+      }
+    }
+    // 横の壁（上のふちから p.b まで）と、ふちの白い線、下に何もない所は 岩のすそ
+    const bot = p.b ?? Math.min(base, p.k === 'ramp' ? Math.min(p.y0, p.y1) : p.y) - 1.4;
+    let prev = null;
+    arenaPerim(p, 2.2, (x, z, nx, nz, k) => {
+      const cur = [x, z, nx, nz];
+      if (k > 0 && prev) {
+        const [px, pz] = prev;
+        const ya = Y(px - nx * 0.01, pz - nz * 0.01), yb = Y(x - nx * 0.01, z - nz * 0.01);
+        const out = [nx, 0, nz];
+        quadC(g, [px, ya, pz], [x, yb, z], [x, bot, z], [px, bot, pz], ap.side, ap.side, ap.sideDk, ap.sideDk, out);
+        // 外が 雲海か 低い所なら、ふちに白い線
+        const mx = (px + x) / 2 + nx * 1.2, mz = (pz + z) / 2 + nz * 1.2;
+        const below = arenaHeightIn(P, mx, mz);
+        if ((below === null || below < (ya + yb) / 2 - 0.5) && !p.dash && !p.ice) {
+          const w = 0.45;
+          quad(g, [px - nx * w, ya + 0.02, pz - nz * w], [x - nx * w, yb + 0.02, z - nz * w], [x, yb + 0.02, z], [px, ya + 0.02, pz], ap.rim, UP);
+        }
+        // 下が 雲海：岩のすそ（内がわへ すぼまる）
+        const bx = (px + x) / 2 - nx * 1.5, bz = (pz + z) / 2 - nz * 1.5;
+        if (p.skirt !== false && arenaHeightIn(P, bx + nx * 2.4, bz + nz * 2.4) === null) {
+          const lay = [[0, 0, ap.rock], [3.5, 1.2, mixc(ap.rock, ap.rockDk, 0.5)], [9, 4, ap.rockDk], [15, 8, shade(ap.rockDk, 0.7)]];
+          for (let s = 0; s < lay.length - 1; s++) {
+            const [d0, i0, c0] = lay[s], [d1, i1, c1] = lay[s + 1];
+            quadC(g, [px - nx * i0, bot - d0, pz - nz * i0], [x - nx * i0, bot - d0, z - nz * i0], [x - nx * i1, bot - d1, z - nz * i1], [px - nx * i1, bot - d1, pz - nz * i1], c0, c0, c1, c1, [nx, -0.3, nz]);
+          }
+        }
+      }
+      prev = cur;
+    });
+  }
+  // さく：くい と 2本の横木
+  for (const f of Arena.fences) {
+    f.pts.forEach(([x, z], k) => {
+      const y = f.ys[k];
+      if (k % 2 === 0) g.cyl(T(x, y - 0.2, z, 0.16, 1.55, 0.16), ap.fenceDk, 6);
+      if (k > 0) {
+        const [x0, z0] = f.pts[k - 1], y0 = f.ys[k - 1];
+        for (const h of [0.6, 1.15]) {
+          const dx = x - x0, dz = z - z0, l = Math.hypot(dx, dz);
+          g.box(T((x + x0) / 2, (y + y0) / 2 + h, (z + z0) / 2, 0.12, 0.14, l + 0.05, Math.atan2(dx, dz)), (k + (h > 1 ? 1 : 0)) % 2 ? ap.fence : ap.fenceDk);
+        }
+      }
+    });
+  }
+  // くじ箱の台（小さな まる台）
+  for (const b of Track.boxes) g.cyl(T(b.x, b.y - 1.1, b.z, 1.1, 0.06, 1.1), ap.rim, 14);
+  // おうえん席：ふわふわの雲（まんなかに 板）
+  {
+    const s = Arena.stand;
+    for (let k = 0; k < 8; k++) {
+      const [x, y, z] = Arena.standPos(k);
+      g.cyl(T(x, y - 0.35, z, 1.6, 0.35, 1.6), ap.stand, 12);
+      for (let q = 0; q < 3; q++) g.sphere(T(x + Math.cos(q * 2.1 + k) * 1.1, y - 0.7, z + Math.sin(q * 2.1 + k) * 1.1, 1.3, 0.8, 1.3), ap.stand, 8, 5, { flat: true });
+    }
+    const [x0, y0, z0] = Arena.standPos(-0.6), [x1, , z1] = Arena.standPos(7.6);
+    const dx = x1 - x0, dz = z1 - z0;
+    g.box(T((x0 + x1) / 2, y0 - 0.5, (z0 + z1) / 2, 2.6, 0.25, Math.hypot(dx, dz), Math.atan2(dx, dz)), ap.bridgeB);
+    void s;
+  }
+  return g;
+}
+
+// 飾りの小道具（アリーナの定義の decor から使う）
+const ArenaKit = {
+  // 雲海に うかぶ 小さな島（木と岩）
+  isle(g, rng, x, y, z, r, opt = {}) {
+    const top = opt.top || hex(0x86cf62), side = opt.side || hex(0xb08a66), dk = opt.dk || hex(0x7d6150);
+    g.cyl(T(x, y - 0.6, z, r, 0.6, r), (p, n) => (n[1] > 0.5 ? top : side), 14);
+    g.cyl(T(x, y - 0.6 - r * 1.2, z, r, r * 1.2, r), (p) => mixc(dk, side, clamp(p[1], 0, 1)), 12, { top: 1, bottom: 0.25 });
+    if (opt.tree !== false) this.tree(g, x + (rng() - 0.5) * r * 0.6, y, z + (rng() - 0.5) * r * 0.6, 0.7 + rng() * 0.5, opt.leaf, opt.leafDk);
+  },
+  tree(g, x, y, z, s, leaf = COL.leaf, leafDk = COL.leafDk) {
+    g.cyl(T(x, y - 0.2, z, 0.35 * s, 2.2 * s, 0.35 * s), COL.trunk, 7);
+    const lc = (p) => mixc(leafDk, leaf, clamp(p[1] * 0.6 + 0.5, 0, 1));
+    g.sphere(T(x, y + 2.6 * s, z, 1.6 * s, 1.4 * s, 1.6 * s), lc, 10, 7, { flat: true });
+    g.sphere(T(x + 0.7 * s, y + 3.4 * s, z + 0.2 * s, 1.0 * s, 0.9 * s, 1.0 * s), lc, 8, 6, { flat: true });
+  },
+  // 旗の柱（てっぺんに 三角の旗）
+  flag(g, x, y, z, col, h = 5) {
+    g.cyl(T(x, y, z, 0.12, h, 0.12), hex(0xfff4e0), 6);
+    g.box(T(x + 0.7, y + h - 0.6, z, 1.4, 0.8, 0.05), col);
+    g.sphere(T(x, y + h + 0.1, z, 0.2, 0.2, 0.2), hex(0xffd166), 6, 4);
+  },
+};
+
+// ===== 46_arena1.js =====
+// アリーナ1「くもの まるひろば」：まるい広場。まん中に 4 本の坂でのぼる高台、まわりに少し高い だんだん、
+// 外がわの輪には 4 つの切れこみ（落ちると雲海）。外のふちは さくで かこってある
+{
+  const Q = Math.PI / 4, HQ = Math.PI / 2;
+  const pieces = [
+    { k: 'sec', x: 0, z: 0, r1: 24, y: 0 },                                         // 内がわの床
+    { k: 'sec', x: 0, z: 0, r1: 8, y: 2.6, c: 'b', b: -1 },                          // まん中の高台
+    // 高台へ のぼる坂（東西南北）
+    { k: 'ramp', x: 11.75, z: 0, hw: 4.25, hd: 2.6, y0: 0, y1: 2.6, dir: 'x-' },
+    { k: 'ramp', x: -11.75, z: 0, hw: 4.25, hd: 2.6, y0: 0, y1: 2.6, dir: 'x+' },
+    { k: 'ramp', x: 0, z: 11.75, hw: 2.6, hd: 4.25, y0: 0, y1: 2.6, dir: 'z-' },
+    { k: 'ramp', x: 0, z: -11.75, hw: 2.6, hd: 4.25, y0: 0, y1: 2.6, dir: 'z+' },
+  ];
+  // 坂と坂の間の 少し高い だんだん（のりこえられる段差）
+  for (let k = 0; k < 4; k++) pieces.push({ k: 'sec', x: 0, z: 0, r0: 13, r1: 19.5, a0: Q + k * HQ - 0.32, a1: Q + k * HQ + 0.32, y: 0.7, c: 'b', b: -0.6 });
+  // 外がわの輪（切れこみを 4 つ あける）
+  for (let k = 0; k < 4; k++) pieces.push({ k: 'sec', x: 0, z: 0, r0: 23.5, r1: 40, a0: Q + k * HQ + 0.085, a1: Q + (k + 1) * HQ - 0.085, y: 0 });
+  // 加速板（外がわの輪の上）
+  for (let k = 0; k < 4; k++) pieces.push({ k: 'sec', x: 0, z: 0, r0: 33, r1: 36, a0: k * HQ - 0.12, a1: k * HQ + 0.12, y: 0, dash: 1 });
+  const boxAt = [];
+  for (let k = 0; k < 4; k++) boxAt.push([Math.cos(Q + k * HQ) * 4, Math.sin(Q + k * HQ) * 4]);
+  for (let k = 0; k < 4; k++) for (const s of [-0.32, 0.32]) boxAt.push([Math.cos(k * HQ + s) * 29, Math.sin(k * HQ + s) * 29]);
+  for (let k = 0; k < 4; k++) boxAt.push([Math.cos(Q + k * HQ) * 16.5, Math.sin(Q + k * HQ) * 16.5]);
+  const fences = [];
+  for (let k = 0; k < 4; k++) fences.push({ x: 0, z: 0, r: 39.4, a0: Q + k * HQ + 0.11, a1: Q + (k + 1) * HQ - 0.11 });
+  defineArena({
+    id: 10,
+    name: 'くもの まるひろば',
+    short: 'まるい広場。まん中の高台と、外の切れこみに 気をつけて',
+    seed: 101,
+    base: 0,
+    pieces, boxAt, fences,
+    loop: { x: 0, z: 0, r: 21.5 },
+    spawn: { x: 0, z: 0, r: 30, a0: Math.PI / 8 },
+    stand: { x: 0, z: -52, y: 9, yaw: 0 },
+    props: [],
+    pal: { cloudLo: 0xdde8f5, cloudTop: 0xffffff, cloudFar: 0xe8f0fa },
+  });
+  COURSES[10].decor = function (g) {
+    const rng = makeRng(1010);
+    // まわりの 小さな浮き島
+    for (let k = 0; k < 9; k++) {
+      const a = k * TAU / 9 + rng() * 0.3, r = 58 + rng() * 22;
+      ArenaKit.isle(g, rng, Math.cos(a) * r, -4 + rng() * 10, Math.sin(a) * r, 4 + rng() * 4);
+    }
+    // さくの旗
+    const cols = [hex(0xff7593), hex(0xffd166), hex(0x6fcf7f), hex(0x8fd3ff)];
+    for (let k = 0; k < 4; k++) for (const s of [-0.5, 0, 0.5]) {
+      const a = k * HQ + s;
+      ArenaKit.flag(g, Math.cos(a) * 41.2, -0.5, Math.sin(a) * 41.2, cols[(k + (s > 0 ? 1 : 0)) % 4], 6);
+    }
+    // 高台の まんなかの 星の印
+    g.cyl(T(0, 2.62, 0, 3, 0.03, 3), hex(0xfff8ea), 20);
+    g.cyl(T(0, 2.64, 0, 2.2, 0.03, 2.2), hex(0xffd166), 5);
+  };
+}
+
+// ===== 46_arena2.js =====
+// アリーナ2「にじいろ だんだんじま」：四角い だんだんの島。まん中は くぼんだ広場（坂で おりる）、
+// 東西に 高い見はらし台（坂で のぼる）、北には 見はらし台どうしを つなぐ 橋（さくなし）。
+// 南の床には 2 つの 穴（落ちると雲海）
+{
+  const pieces = [
+    { k: 'rect', x: 0, z: 0, hw: 12, hd: 9, y: -2.2, b: -3.8 },                       // まん中の くぼみ
+    { k: 'ramp', x: -8, z: 0, hw: 4, hd: 2.6, y0: -2.2, y1: 0, dir: 'x-' },             // くぼみの坂（西）
+    { k: 'ramp', x: 8, z: 0, hw: 4, hd: 2.6, y0: -2.2, y1: 0, dir: 'x+' },              // くぼみの坂（東）
+    { k: 'rect', x: 0, z: 15.5, hw: 26, hd: 6.5, y: 0 },                                // 北の床
+    { k: 'rect', x: 0, z: -11, hw: 26, hd: 2, y: 0 },                                  // 南の床（くぼみぞいの帯）
+    { k: 'rect', x: -22, z: -17.5, hw: 4, hd: 4.5, y: 0 },                              // 南の床（すきまで 3 つに）
+    { k: 'rect', x: 0, z: -17.5, hw: 14, hd: 4.5, y: 0 },
+    { k: 'rect', x: 22, z: -17.5, hw: 4, hd: 4.5, y: 0 },
+    { k: 'rect', x: -19, z: 0, hw: 7, hd: 9, y: 0 },                                    // 西の床
+    { k: 'rect', x: 19, z: 0, hw: 7, hd: 9, y: 0 },                                     // 東の床
+    { k: 'rect', x: -33, z: 0, hw: 7, hd: 30, y: 3.2, c: 'b', b: -1 },                 // 西の見はらし台
+    { k: 'rect', x: 33, z: 0, hw: 7, hd: 30, y: 3.2, c: 'b', b: -1 },                  // 東の見はらし台
+    { k: 'ramp', x: -21.5, z: 0, hw: 4.5, hd: 2.6, y0: 0, y1: 3.2, dir: 'x-' },        // 見はらし台への坂
+    { k: 'ramp', x: 21.5, z: 0, hw: 4.5, hd: 2.6, y0: 0, y1: 3.2, dir: 'x+' },
+    { k: 'rect', x: 0, z: 27, hw: 26.2, hd: 2.6, y: 3.2, c: 'c', b: 1.8 },             // 北の橋
+    { k: 'rect', x: 0, z: 27, hw: 3, hd: 1.6, y: 3.23, dash: 1, b: 2.4 },              // 橋の加速板
+    { k: 'rect', x: -33, z: -22, hw: 1.6, hd: 3, y: 3.23, dash: 1, b: 2.4 },           // 見はらし台の加速板
+    { k: 'rect', x: 33, z: 22, hw: 1.6, hd: 3, y: 3.23, dash: 1, b: 2.4 },
+  ];
+  const boxAt = [
+    [-3, -3], [3, -3], [-3, 3], [3, 3],
+    [-33, -10], [-33, 10], [33, -10], [33, 10],
+    [-10, 27], [10, 27],
+    [0, 15.5], [0, -15.5], [-19, 6.5], [19, -6.5], [-22, -16], [22, -16],
+  ];
+  const fences = [
+    { x0: -39.4, z0: -29.4, x1: -39.4, z1: 29.4 }, { x0: 39.4, z0: -29.4, x1: 39.4, z1: 29.4 },
+    { x0: -39.4, z0: -29.4, x1: -26.6, z1: -29.4 }, { x0: 26.6, z0: -29.4, x1: 39.4, z1: -29.4 },
+    { x0: -12, z0: -21.4, x1: 12, z1: -21.4 },
+  ];
+  defineArena({
+    id: 11,
+    name: 'にじいろ だんだんじま',
+    short: 'くぼみ・見はらし台・橋。高い所から ねらおう',
+    seed: 111,
+    base: 0,
+    pieces, boxAt, fences,
+    loop: { x: 0, z: 0, r: 16 },
+    spawn: { x: 0, z: 0, r: 16, a0: Math.PI / 8 },
+    stand: { x: 0, z: -40, y: 10, yaw: 0 },
+    apal: { floorA: 0xfbe3e8, floorB: 0xf3d0db, platA: 0xc8e8b0, platB: 0xb0dc98, bridgeA: 0xe8c890, bridgeB: 0xd8b070, side: 0xe0b8c8, sideDk: 0xb48ca0 },
+    pal: { cloudLo: 0xf5e0ea, cloudTop: 0xffffff, cloudFar: 0xf8eaf2 },
+    env: {
+      top: [0.42, 0.62, 0.95], bottom: [0.98, 0.86, 0.9], fogCol: [0.96, 0.88, 0.94], fog: [90, 340],
+    },
+  });
+  COURSES[11].decor = function (g) {
+    const rng = makeRng(1110);
+    for (let k = 0; k < 10; k++) {
+      const a = k * TAU / 10 + rng() * 0.3, r = 62 + rng() * 22;
+      ArenaKit.isle(g, rng, Math.cos(a) * r, -6 + rng() * 12, Math.sin(a) * r, 4 + rng() * 5, { leaf: hex(0xffb3c8), leafDk: hex(0xe67fa0) });
+    }
+    // にじの アーチ（北の空の遠く。見た目だけ）
+    const rainbow = [0xff7593, 0xffb347, 0xffe066, 0x8ee06a, 0x6fc3ff, 0xb98cff].map(hex);
+    rainbow.forEach((c, i) => g.arc(T(0, -14, 95, 1, 1, 1), c, 70 - i * 2.2, 1.1, 0.08, Math.PI - 0.08, 40, 5));
+    // 見はらし台の旗
+    for (const sx of [-1, 1]) for (const z of [-26, -8, 8, 26]) ArenaKit.flag(g, sx * 39.8, 3.0, z, rainbow[(z / 6 + 6 + sx) % 6 | 0], 5);
+  };
+}
+
+// ===== 46_arena3.js =====
+// アリーナ3「ほしふる こおりじま」：夜空の 星の形の島。まん中の 凍った広場から 5 本の橋が のび、
+// 先に まるい島。北の島だけ 高い（坂の橋で のぼる）。島と島の間の一部は 細い輪の道で つながる。
+// さくは まん中の広場のまわり（橋の入口は あいている）だけ
+{
+  const ARM = 30, arms = [];
+  for (let k = 0; k < 5; k++) arms.push(Math.PI / 2 + k * TAU / 5);
+  const pieces = [
+    { k: 'sec', x: 0, z: 0, r1: 15, y: 0 },                          // まん中の広場
+    { k: 'sec', x: 0, z: 0, r1: 7, y: 0.02, ice: 1, b: -1 },         // まん中の 凍った池
+  ];
+  arms.forEach((a, k) => {
+    const cx = Math.cos(a) * ARM, cz = Math.sin(a) * ARM, high = k === 0;
+    pieces.push({ k: 'sec', x: cx, z: cz, r1: 9, y: high ? 2.4 : 0, c: high ? 'b' : 'a', b: high ? -1 : undefined });
+    // 橋（まん中 → 島）。ローカルの z が 外向き
+    const rot = a - Math.PI / 2, mid = 17.5;
+    if (high) pieces.push({ k: 'ramp', x: Math.cos(a) * mid, z: Math.sin(a) * mid, hw: 3, hd: 6.5, y0: 0, y1: 2.4, dir: 'z+', rot });
+    else pieces.push({ k: 'rect', x: Math.cos(a) * mid, z: Math.sin(a) * mid, hw: 3, hd: 6.5, y: 0, c: 'c', rot });
+    // 2 本の橋に 加速板
+    if (k === 2 || k === 3) pieces.push({ k: 'rect', x: Math.cos(a) * mid, z: Math.sin(a) * mid, hw: 1.4, hd: 1.6, y: 0.03, dash: 1, rot, b: -0.5 });
+    // 島の外がわの 凍った所
+    if (!high) pieces.push({ k: 'sec', x: cx + Math.cos(a) * 3.5, z: cz + Math.sin(a) * 3.5, r1: 3.6, y: 0.02, ice: 1, b: -0.5 });
+  });
+  // 島と島をつなぐ 細い輪の道（北の高い島の両どなりは つながない）
+  for (let k = 1; k < 4; k++) pieces.push({ k: 'sec', x: 0, z: 0, r0: 28, r1: 32, a0: arms[k], a1: arms[k + 1], y: 0, c: 'c' });
+  const boxAt = [[0, 9.5], [-8.2, -4.8], [8.2, -4.8]];
+  arms.forEach((a) => {
+    const cx = Math.cos(a) * ARM, cz = Math.sin(a) * ARM, t = a + Math.PI / 2;
+    boxAt.push([cx + Math.cos(t) * 4, cz + Math.sin(t) * 4], [cx - Math.cos(t) * 4, cz - Math.sin(t) * 4]);
+  });
+  // 輪の道の まんなかにも
+  for (let k = 1; k < 4; k++) { const a = (arms[k] + arms[k + 1]) / 2; boxAt.push([Math.cos(a) * 30, Math.sin(a) * 30]); }
+  // 島の上の 水晶の柱（当たる）
+  const props = [];
+  arms.forEach((a, k) => {
+    if (k === 0) return;
+    props.push({ x: Math.cos(a) * ARM, z: Math.sin(a) * ARM, r: 1.1, h: 3.5, kind: 'crystal' });
+  });
+  defineArena({
+    id: 12,
+    name: 'ほしふる こおりじま',
+    short: '夜の 星の島。凍った床は すべるよ',
+    seed: 121,
+    base: 0,
+    pieces, boxAt, props,
+    fences: arms.map((a, k) => ({ x: 0, z: 0, r: 14.5, a0: a + 0.36, a1: (k < 4 ? arms[k + 1] : arms[0] + TAU) - 0.36 })),
+    loop: { x: 0, z: 0, r: 9.8 },
+    spawn: { x: 0, z: 0, r: 10, a0: Math.PI / 8 },
+    stand: { x: 0, z: -48, y: 8, yaw: 0 },
+    apal: {
+      floorA: 0x4a4c8a, floorB: 0x55589a, platA: 0x7a6cff, platB: 0x6a5ce6, bridgeA: 0x3a3c70, bridgeB: 0x44478a,
+      side: 0x34325a, sideDk: 0x22224a, rim: 0x9fe8ff, rock: 0x5c5a7a, rockDk: 0x34325a, ice: 0xcfeeff, iceB: 0xb4e0f8,
+      dashA: 0x5ef0ff, dashB: 0xfff6b0, rampA: 0xffe08a, rampB: 0x8a7cff,
+    },
+    pal: { cloudLo: 0x3a3c78, cloudTop: 0x6a6cae, cloudFar: 0x4a4c8a },
+    env: {
+      top: [0.03, 0.04, 0.14], bottom: [0.2, 0.18, 0.42], sun: [0.55, 0.6, 0.9], fogCol: [0.12, 0.12, 0.3], fog: [70, 330],
+      light: [-0.35, 0.8, -0.45], lightCol: [0.55, 0.62, 0.95], ambLo: [0.32, 0.26, 0.5], ambHi: [0.35, 0.42, 0.85],
+    },
+  });
+  COURSES[12].decor = function (g) {
+    const rng = makeRng(1210);
+    const rock = hex(0x6a688c), rockDk = hex(0x45436a);
+    for (let k = 0; k < 8; k++) {
+      const a = k * TAU / 8 + 0.4 + rng() * 0.3, r = 60 + rng() * 25;
+      ArenaKit.isle(g, rng, Math.cos(a) * r, -8 + rng() * 14, Math.sin(a) * r, 3 + rng() * 4, { top: hex(0x8c8aa8), side: rock, dk: rockDk, tree: false });
+    }
+  };
+  COURSES[12].decorGlow = function (g) {
+    const rng = makeRng(1211);
+    CourseKit.stars(g, rng, 380, 0, 0, 280, hex(0xbcd4ff));
+    g.sphere(T(-150, 110, 200, 30, 30, 30), (p) => mixc(hex(0xfff2c0), hex(0xfffbe8), p[1] * 0.5 + 0.5), 20, 12);
+    // 水晶の柱（光る）
+    for (const o of Track.colliders) {
+      if (o.kind !== 'crystal') continue;
+      const c = [hex(0x7fe6ff), hex(0xb98cff), hex(0xff9ce0)][Math.floor(rng() * 3)];
+      for (let k = 0; k < 4; k++) {
+        const s = 0.35 + rng() * 0.4, h = 1.8 + rng() * 1.8;
+        g.cyl(T(o.x + (rng() - 0.5) * 1.2, o.y - 0.2, o.z + (rng() - 0.5) * 1.2, s, h, s, rng() * 3, (rng() - 0.5) * 0.4), (p) => mixc(c, COL.white, p[1] * 0.6), 6, { top: 0, flat: true });
+      }
+    }
+    // 橋のふちの 光る点
+    for (const a of [Math.PI / 2, Math.PI / 2 + TAU / 5, Math.PI / 2 + 2 * TAU / 5, Math.PI / 2 + 3 * TAU / 5, Math.PI / 2 + 4 * TAU / 5]) {
+      const t = a + Math.PI / 2;
+      for (let r = 15.5; r <= 23; r += 2.5) for (const s of [-3.1, 3.1]) {
+        const x = Math.cos(a) * r + Math.cos(t) * s, z = Math.sin(a) * r + Math.sin(t) * s;
+        const y = (Track.terH(x - Math.cos(t) * s * 0.05, z - Math.sin(t) * s * 0.05) ?? 0) + 0.12;
+        g.sphere(T(x, y, z, 0.16, 0.16, 0.16), hex(0x9fe8ff), 5, 3);
+      }
+    }
+  };
+}
+
 // ===== 50_kart.js =====
 // カートの物理（自分・CPU・いつかリモートの人も、すべて同じ kartStep で動く）
 //
@@ -4736,6 +5314,368 @@ function aiWantsItem(k) {
   return true;
 }
 
+// ===== 66_battle_ai.js =====
+// バトルの CPU：走る線がないので、アリーナに「道しるべ」（ノード）を はりめぐらせて、そこを たどって動く
+//   - 道しるべ：床の上に 5.5 m おきの点と、坂・橋の上の点。となりどうしで「まっすぐ行ける」（落ちない・のぼれない段差がない）なら つなぐ
+//   - どこからどこへでも 次に行く点（next）を 先に計算しておく（Floyd–Warshall）
+//   - CPU は 0.2 秒ごとに「何をするか」を決める：くじ箱を取りに行く／相手を追う／逃げる／ほしのかけらを拾う
+//   - 決めたら、まっすぐ行けるなら そのまま、行けないなら 道しるべを たどる。前に がけがあれば ブレーキ
+// 乱数は Race.rng だけ（どの端末でも同じ動きになる）
+const NAV_STEP = 5.5;
+
+// a → b に まっすぐ行けるか（a からの段差：のぼりは 0.85 m まで、おりるのは よい。両がわ 1 m も 床があること）
+function arenaLOS(ax, az, bx, bz, side = 1.0) {
+  const dx = bx - ax, dz = bz - az, L = Math.hypot(dx, dz);
+  if (L < 0.01) return true;
+  const n = Math.ceil(L / 0.8), rx = -dz / L * side, rz = dx / L * side;
+  let prev = arenaH(ax, az);
+  if (prev === null) return false;
+  for (let k = 1; k <= n; k++) {
+    const t = k / n, x = ax + dx * t, z = az + dz * t;
+    const h = arenaH(x, z);
+    if (h === null || h - prev > 0.85) return false;
+    if (side > 0) {
+      const h1 = arenaH(x + rx, z + rz), h2 = arenaH(x - rx, z - rz);
+      if (h1 === null || h2 === null || h1 - h > 0.85 || h2 - h > 0.85) return false;
+    }
+    // 柱・さく・かべ（高さが重なる物）
+    if (arenaColAt(x, z, h, 1.1)) return false;
+    prev = h;
+  }
+  return true;
+}
+
+// 向き yaw に まっすぐ len m 進むと 雲海に出るか。出るなら そこまでの きょり、出ないなら -1
+// さく・かべ（当たる物）に先に当たるなら 落ちないので -1
+function arenaVoidAhead(x, z, yaw, len) {
+  const fx = Math.sin(yaw), fz = Math.cos(yaw), F = Arena.guards;
+  for (let d = 1.2; d <= len; d += 1.2) {
+    const px = x + fx * d, pz = z + fz * d;
+    for (let i = 0; i < F.length; i++) { const c = F[i], ex = px - c.x, ez = pz - c.z; if (ex * ex + ez * ez < (c.r + 0.6) * (c.r + 0.6)) return -1; }
+    if (arenaH(px, pz) === null) return d;
+  }
+  return -1;
+}
+
+// 当たる物を 4 m の格子に入れておく（近くだけ しらべる）
+function buildArenaColGrid() {
+  const G = new Map();
+  for (const c of Track.colliders) {
+    const r = c.r + 1.2;
+    for (let gx = Math.floor((c.x - r) / 4); gx <= Math.floor((c.x + r) / 4); gx++)
+      for (let gz = Math.floor((c.z - r) / 4); gz <= Math.floor((c.z + r) / 4); gz++) {
+        const key = gx * 1000 + gz;
+        if (!G.has(key)) G.set(key, []);
+        G.get(key).push(c);
+      }
+  }
+  Arena.cgrid = G;
+}
+// (x, z, 高さ h) が 当たる物から m 以内か
+function arenaColAt(x, z, h, m) {
+  const L = Arena.cgrid.get(Math.floor(x / 4) * 1000 + Math.floor(z / 4));
+  if (!L) return false;
+  for (let i = 0; i < L.length; i++) {
+    const c = L[i], ex = x - c.x, ez = z - c.z, rr = c.r + m;
+    if (ex * ex + ez * ez < rr * rr && h > c.y - 2 && h < c.y + c.h) return true;
+  }
+  return false;
+}
+
+// まわり 2.5 m に 床がある（がけのふちではない）
+function arenaSafeSpot(x, z) {
+  for (let k = 0; k < 8; k++) { const a = k * TAU / 8; if (arenaH(x + Math.cos(a) * 2.5, z + Math.sin(a) * 2.5) === null) return false; }
+  return true;
+}
+
+function buildArenaNav(def) {
+  Arena.guards = Track.colliders.filter((c) => c.kind === 'fence');
+  buildArenaColGrid();
+  const P = def.pieces;
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (const p of P) {
+    const r = p.k === 'sec' ? p.r1 : Math.hypot(p.hw, p.hd);
+    x0 = Math.min(x0, p.x - r); x1 = Math.max(x1, p.x + r); z0 = Math.min(z0, p.z - r); z1 = Math.max(z1, p.z + r);
+  }
+  const X = [], Z = [];
+  // 床のまわり 2 m が 同じ高さ（ふちから はなれた所）だけ
+  const solid = (x, z) => {
+    const h = arenaH(x, z);
+    if (h === null) return false;
+    for (let k = 0; k < 8; k++) {
+      const a = k * TAU / 8, q = arenaH(x + Math.cos(a) * 2.2, z + Math.sin(a) * 2.2);
+      if (q === null || Math.abs(q - h) > 0.6) return false;
+    }
+    for (const c of Track.colliders) if (c.kind !== 'wall' && (x - c.x) ** 2 + (z - c.z) ** 2 < (c.r + 1.6) ** 2) return false;
+    return true;
+  };
+  const add = (x, z) => {
+    const h = arenaH(x, z);
+    if (h === null || arenaColAt(x, z, h, 1.5)) return; // かべ・柱の すぐそばには 置かない
+    for (let i = 0; i < X.length; i++) if ((X[i] - x) ** 2 + (Z[i] - z) ** 2 < 4) return;
+    X.push(x); Z.push(z);
+  };
+  for (let z = Math.floor(z0 / NAV_STEP) * NAV_STEP; z <= z1; z += NAV_STEP) {
+    for (let x = Math.floor(x0 / NAV_STEP) * NAV_STEP; x <= x1; x += NAV_STEP) if (solid(x, z)) add(x, z);
+  }
+  // 坂・細い橋：まん中の線の上に 点を足す（格子の点が のりにくいので）
+  for (const p of P) {
+    if (p.k === 'sec' || p.dash || p.ice) continue;
+    const longZ = p.k === 'ramp' ? p.ax === 'z' : p.hd >= p.hw;
+    const half = longZ ? p.hd : p.hw;
+    if (p.k === 'rect' && Math.min(p.hw, p.hd) > 4) continue;
+    for (let u = -half - 2.5; u <= half + 2.6; u += 2.5) {
+      const lx = longZ ? 0 : u, lz = longZ ? u : 0;
+      const x = p.x + lx * p.rc - lz * p.rs, z = p.z + lx * p.rs + lz * p.rc;
+      if (arenaH(x, z) !== null) add(x, z);
+    }
+  }
+  const n = X.length;
+  const Y = X.map((x, i) => arenaH(x, Z[i]));
+  // つなぐ（向きつき：おりるだけの所もある）
+  const INF = 1e9;
+  const dist = new Float32Array(n * n).fill(INF), next = new Int16Array(n * n).fill(-1);
+  for (let i = 0; i < n; i++) {
+    dist[i * n + i] = 0; next[i * n + i] = i;
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const d = Math.hypot(X[j] - X[i], Z[j] - Z[i]);
+      if (d > NAV_STEP * 1.6) continue;
+      if (arenaLOS(X[i], Z[i], X[j], Z[j])) { dist[i * n + j] = d + Math.max(0, Y[j] - Y[i]) * 0.5; next[i * n + j] = j; }
+    }
+  }
+  for (let k = 0; k < n; k++) {
+    for (let i = 0; i < n; i++) {
+      const dik = dist[i * n + k];
+      if (dik >= INF) continue;
+      for (let j = 0; j < n; j++) {
+        const v = dik + dist[k * n + j];
+        if (v < dist[i * n + j]) { dist[i * n + j] = v; next[i * n + j] = next[i * n + k]; }
+      }
+    }
+  }
+  Arena.nav = { n, X, Z, Y, dist, next };
+}
+// (x, z) から まっすぐ行ける いちばん近い道しるべ（なければ ただ いちばん近いもの）
+function navNearest(x, z, from = true) {
+  const N = Arena.nav;
+  let best = -1, bd = Infinity, best2 = -1, bd2 = Infinity;
+  for (let i = 0; i < N.n; i++) {
+    const d = (N.X[i] - x) ** 2 + (N.Z[i] - z) ** 2;
+    if (d < bd2) { bd2 = d; best2 = i; }
+  }
+  // 近い順に 6 つまで 見て、まっすぐ行けるものを
+  const cand = [];
+  for (let i = 0; i < N.n; i++) { const d = (N.X[i] - x) ** 2 + (N.Z[i] - z) ** 2; if (d < 400) cand.push(i); }
+  cand.sort((a, b) => ((N.X[a] - x) ** 2 + (N.Z[a] - z) ** 2) - ((N.X[b] - x) ** 2 + (N.Z[b] - z) ** 2) || a - b);
+  for (let k = 0; k < cand.length && k < 6; k++) {
+    const i = cand[k];
+    const ok = from ? arenaLOS(x, z, N.X[i], N.Z[i], 0.6) : arenaLOS(N.X[i], N.Z[i], x, z, 0.6);
+    if (ok) { const d = (N.X[i] - x) ** 2 + (N.Z[i] - z) ** 2; if (d < bd) { bd = d; best = i; } break; }
+  }
+  return best >= 0 ? best : best2;
+}
+
+// CPU の強さ（Race.cls.id：0 そよかぜ / 1 はやて / 2 あらし）
+const BAI_SKILL = [
+  { aim: 0.24, plan: 18, wait: 1.4, flee: 0.3, range: 22 },
+  { aim: 0.15, plan: 12, wait: 0.8, flee: 0.6, range: 28 },
+  { aim: 0.09, plan: 8, wait: 0.4, flee: 0.85, range: 34 },
+];
+
+function battleAiInit(k) {
+  const A = k.ai;
+  A.bGoal = -1;       // 0 くじ箱 / 1 相手を追う / 2 にげる / 3 かけら / 4 ぶらぶら
+  A.bTx = k.x; A.bTz = k.z; A.bTgt = -1; A.bDirect = 1; A.bWp = -1; A.bGn = -1;
+  A.bHold = 0; A.bRevT = 0; A.bTurnT = 0; A.bStuckT = 0; A.bNoProg = 0; A.bBanX = 0; A.bBanZ = 0; A.bBanT = 0; A.bWander = Math.floor(Race.rng() * 1000);
+}
+
+const _bv = [0, 0];
+function battleAiFill(k, dt) {
+  const A = k.ai, I = k.inp;
+  if (A.bGoal === undefined) battleAiInit(k);
+  I.item = false; I.drift = false;
+  if (Race.state === 'countdown' || Race.state === 'ready') { I.steer = 0; I.accel = Race.cdT < 0.6 ? 1 : 0; I.brake = false; return; }
+  if (Race.state !== 'race') { I.steer = 0; I.accel = 0; I.brake = false; return; }
+  const SK = BAI_SKILL[Race.cls.id] || BAI_SKILL[1];
+  // ---- 何をするか 決める（ときどき）----
+  if ((Race.stepN + k.id * 3) % SK.plan === 0 || A.bGoal < 0) battlePlan(k, SK);
+  // ---- 目的地へ：まっすぐ行けるなら そのまま、ダメなら 道しるべ ----
+  const N = Arena.nav;
+  let tx = A.bTx, tz = A.bTz;
+  if (A.bGoal === 1 || A.bGoal === 2) { const T0 = Race.karts[A.bTgt]; if (T0 && A.bGoal === 1) { tx = T0.x; tz = T0.z; } }
+  if (!A.bDirect && A.bWp >= 0) {
+    // 道しるべに近づいたら 次へ
+    if ((N.X[A.bWp] - k.x) ** 2 + (N.Z[A.bWp] - k.z) ** 2 < 3.2 * 3.2) {
+      if (A.bWp === A.bGn) A.bDirect = 1;
+      else { const nx = N.next[A.bWp * N.n + A.bGn]; A.bWp = nx >= 0 ? nx : A.bGn; }
+    }
+    if (!A.bDirect) { tx = N.X[A.bWp]; tz = N.Z[A.bWp]; }
+  }
+  const sp = k.spd;
+  const want = Math.atan2(tx - k.x, tz - k.z);
+  const ang = angDiff(k.yaw, want);
+  const dist = Math.hypot(tx - k.x, tz - k.z);
+  let steer = clamp(-ang * 2.4, -1, 1), accel = 1, brake = false;
+  // 大きく曲がるときは ゆるめる
+  if (Math.abs(ang) > 0.9) { accel = 0.55; if (sp > 14) brake = true; }
+  if (dist < 6 && Math.abs(ang) > 0.6 && sp > 9) accel = 0.3;
+  // 目的の近くでは ゆっくり（がけのそばの かけら・くじ箱で 落ちないように）
+  if (A.bGoal !== 1 && dist < 7 && sp > 11) accel = 0;
+  // 近いのに うしろにある：バックで向きを変える（ぐるぐる回りつづけないように）
+  if (dist < 8 && Math.abs(ang) > 1.5 && sp < 8 && A.bTurnT <= 0 && A.bRevT <= 0) A.bTurnT = 0.7;
+  if (A.bTurnT > 0) { A.bTurnT -= dt; accel = 0; brake = true; steer = clamp(ang * 2.4, -1, 1); }
+  // 前に がけ（雲海）があれば止まる（さく・かべの向こうは だいじょうぶ）
+  if (k.grounded && sp > 1) {
+    const d = arenaVoidAhead(k.x, k.z, k.yaw, 2.2 + sp * sp / 60 + sp * 0.12);
+    if (d >= 0) {
+      // いちばん安全で、目的地に近い向きへ ハンドルを切る（右へ切ると yaw が へる）
+      let best = 0, bs = -Infinity;
+      for (const off of [-1, -0.5, 0.5, 1]) {
+        const h = k.yaw - off * 0.9, vd = arenaVoidAhead(k.x, k.z, h, 6);
+        const sc = (vd < 0 ? 20 : vd) - Math.abs(angDiff(h, want)) * 1.5;
+        if (sc > bs) { bs = sc; best = off; }
+      }
+      steer = best;
+      accel = 0;
+      // 止まりきれないときは ブレーキ。とても近いときは 止まって 少しさがる（うしろが がけなら さがらない）
+      brake = sp > 3 ? d < 2.5 + sp * sp / 50 : d < 2.5 && arenaVoidAhead(k.x, k.z, k.yaw + Math.PI, 3) < 0;
+    }
+  }
+  // ---- 動けない：少しバック ----
+  if (Race.raceT > 1.5 && Math.abs(sp) < 1.5 && k.spinT <= 0 && k.grounded && A.bRevT <= 0 && A.bTurnT <= 0) A.bStuckT += dt; else A.bStuckT = Math.max(0, A.bStuckT - dt);
+  if (A.bStuckT > 0.9) { A.bRevT = 0.8; A.bStuckT = 0; }
+  if (A.bRevT > 0) { A.bRevT -= dt; accel = 0; brake = true; steer = -steer; }
+  // バックするとき：うしろが がけなら やめて 前へ
+  if (brake && sp < 1 && arenaVoidAhead(k.x, k.z, k.yaw + Math.PI, 2.5 + Math.max(0, -sp) * 0.5) >= 0) {
+    A.bRevT = 0; A.bTurnT = 0; brake = false; accel = 0.6;
+  }
+  // 目的に 近づけない（かべの向こうなど）：しばらく その場所を さける
+  if (A.bGoal !== 1 && Math.abs(sp) < 4 && k.spinT <= 0) A.bNoProg += dt; else A.bNoProg = Math.max(0, A.bNoProg - dt * 0.5);
+  if (A.bNoProg > 2.5) { A.bNoProg = 0; A.bBanX = A.bTx; A.bBanZ = A.bTz; A.bBanT = 8; A.bGoal = -1; }
+  if (A.bBanT > 0) A.bBanT -= dt;
+  I.steer = steer; I.accel = accel; I.brake = brake;
+  // ---- アイテム ----
+  battleAiItem(k, SK, dt);
+}
+
+// 目的を決める
+function battlePlan(k, SK) {
+  const A = k.ai, B = Battle;
+  const K = Race.karts;
+  const banned = (x, z) => A.bBanT > 0 && (x - A.bBanX) ** 2 + (z - A.bBanZ) ** 2 < 9;
+  // いちばん近い相手（まだ のこっている人）
+  let near = null, nd = Infinity;
+  for (const o of K) {
+    if (o === k || o.bOut || o.rescue) continue;
+    const d = Math.hypot(o.x - k.x, o.z - k.z) + (Math.abs(o.y - k.y) > 2 ? 12 : 0);
+    if (d < nd) { nd = d; near = o; }
+  }
+  const has = k.item && !k.roll;
+  const atk = has && (k.item === 'ball' || k.item === 'star');
+  let goal = 4, tx = k.x, tz = k.z, tgt = -1;
+  // にげる：ふうせん のこり 1 こで、近くに アイテムを持った相手
+  let threat = null;
+  if (B.rule === 0 && k.bal <= 1 && !atk) {
+    for (const o of K) {
+      if (o === k || o.bOut || !o.item || o.roll) continue;
+      const d = Math.hypot(o.x - k.x, o.z - k.z);
+      if (d < 18 && (o.item === 'ball' || o.item === 'star')) { threat = o; break; }
+    }
+  }
+  if (threat && Race.rng() < SK.flee) {
+    goal = 2; tgt = threat.id;
+    // 相手から はなれる向きで、いちばん遠い道しるべ（近いものから）
+    const N = Arena.nav;
+    let best = -1, bs = -Infinity;
+    for (let i = 0; i < N.n; i++) {
+      const dm = Math.hypot(N.X[i] - k.x, N.Z[i] - k.z);
+      if (dm > 22) continue;
+      const s = Math.hypot(N.X[i] - threat.x, N.Z[i] - threat.z) - dm * 0.4;
+      if (s > bs) { bs = s; best = i; }
+    }
+    if (best >= 0) { tx = N.X[best]; tz = N.Z[best]; }
+  } else if (has && near && (atk ? nd < SK.range + 25 : k.item !== 'dash')) {
+    // 玉・ねらいぼしは 追いかけて当てる。わな・バリアも 近くへ（わなは うしろに置く、バリアは ぶつかる）
+    goal = 1; tgt = near.id; tx = near.x; tz = near.z;
+  } else {
+    // くじ箱（アイテムがないとき）と、ほしのかけら
+    let bd = Infinity;
+    if (!k.item && !k.roll) {
+      for (const b of Track.boxes) {
+        if (b.gone > 0.3 || banned(b.x, b.z)) continue;
+        const d = Math.hypot(b.x - k.x, b.z - k.z) + Math.abs(b.y - 1.1 - k.y) * 3;
+        if (d < bd) { bd = d; tx = b.x; tz = b.z; goal = 0; }
+      }
+    }
+    if (B.rule === 1) {
+      for (const f of B.frags) {
+        if (f.vy > 0.5 || f.own === k.id && f.t < 1.2 || banned(f.x, f.z) || !arenaSafeSpot(f.x, f.z)) continue;
+        const d = Math.hypot(f.x - k.x, f.z - k.z) * 0.75;
+        if (d < bd) { bd = d; tx = f.x; tz = f.z; goal = 3; }
+      }
+    }
+    if (goal === 4) {
+      if (near && (has || Race.rng() < 0.5)) { goal = 1; tgt = near.id; tx = near.x; tz = near.z; }
+      else {
+        // ぶらぶら：道しるべを 順に
+        const N = Arena.nav;
+        A.bWander = (A.bWander + 7) % N.n;
+        tx = N.X[A.bWander]; tz = N.Z[A.bWander];
+      }
+    }
+  }
+  A.bGoal = goal; A.bTx = tx; A.bTz = tz; A.bTgt = tgt;
+  // 道を決める
+  if (arenaLOS(k.x, k.z, tx, tz, 0.9)) { A.bDirect = 1; A.bWp = -1; }
+  else {
+    A.bDirect = 0;
+    const a = navNearest(k.x, k.z, true), b = navNearest(tx, tz, false);
+    A.bGn = b;
+    A.bWp = a;
+    // いまの点に もう着いているなら 次へ
+    const N = Arena.nav;
+    if (a >= 0 && b >= 0 && (N.X[a] - k.x) ** 2 + (N.Z[a] - k.z) ** 2 < 9) { const nx = N.next[a * N.n + b]; if (nx >= 0) A.bWp = nx; }
+    if (a < 0 || b < 0) A.bDirect = 1;
+  }
+}
+
+// アイテムを使うか
+function battleAiItem(k, SK, dt) {
+  const A = k.ai, I = k.inp;
+  if (!k.item || k.roll) { A.bHold = 0; return; }
+  A.bHold += dt;
+  if (A.bHold < SK.wait) return;
+  const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
+  let use = false;
+  // 前・うしろの いちばん ねらいやすい相手
+  let front = null, fd = Infinity, back = null, bd = Infinity;
+  for (const o of Race.karts) {
+    if (o === k || o.bOut || o.rescue || Math.abs(o.y - k.y) > 2.2) continue;
+    const dx = o.x - k.x, dz = o.z - k.z, d = Math.hypot(dx, dz);
+    const a = Math.abs(angDiff(k.yaw, Math.atan2(dx, dz)));
+    if (a < SK.aim + 2.0 / Math.max(d, 4) && d < SK.range && d < fd) { fd = d; front = o; }
+    if (dx * fx + dz * fz < 0 && d < 13 && d < bd) { bd = d; back = o; }
+  }
+  const clear = (d) => arenaLOS(k.x, k.z, k.x + fx * d, k.z + fz * d, 0);
+  switch (k.item) {
+    // 前の相手に まっすぐ投げる。長く持っていたら だいたいの向きでも
+    case 'ball': use = (!!front && arenaLOS(k.x, k.z, front.x, front.z, 0)) || (A.bHold > 6 && clear(14) && Race.rng() < 0.05); break;
+    case 'star': use = k.rank > 1 ? true : !!front; break;
+    case 'trap': use = !!back || A.bHold > 5; break;
+    case 'dash': use = Math.abs(angDiff(k.yaw, Math.atan2(A.bTx - k.x, A.bTz - k.z))) < 0.3 && arenaLOS(k.x, k.z, k.x + fx * 20, k.z + fz * 20, 1.2) && (A.bGoal !== 0 || A.bHold > 3); break;
+    case 'barrier': {
+      // 相手が近い（ぶつかって スピンさせる）・飛んでくる物がある
+      let danger = A.bHold > 8;
+      for (const o of Race.karts) if (o !== k && !o.bOut && !o.rescue && Math.hypot(o.x - k.x, o.z - k.z) < 10 && Math.abs(o.y - k.y) < 2) danger = true;
+      for (const it of Items.list) if (it.owner !== k && it.type !== 'trap' && Math.hypot(it.x - k.x, it.z - k.z) < 12) danger = true;
+      use = danger;
+      break;
+    }
+  }
+  if (use) { I.item = true; A.bHold = 0; }
+}
+
 // ===== 70_items.js =====
 // アイテム：くじ箱（アイテムボックス）・5種類のアイテム・飛んでいく物
 // くじの中身と当たり判定は Race.rng（種つきの乱数）だけを使う（同じ種なら、どの端末でも同じ結果になる）
@@ -4973,7 +5913,7 @@ function drawItemGlows(t) {
 // 外から合図する口：Race.setup(opts) で用意 → Race.startCountdown() でカウントダウン開始（通信対戦では両方が同じ時刻に呼ぶ）
 const Race = {
   STEP: 1 / 60,
-  mode: 'gp',            // gp（CPU とレース）| ta（タイムアタック：ひとり）| demo（タイトルの背景）
+  mode: 'gp',            // gp（CPU とレース）| ta（タイムアタック：ひとり）| demo（タイトルの背景）| battle（アリーナでバトル。82_battle.js）
   cls: CLASSES[1],
   laps: 3,
   karts: [], player: null,
@@ -4990,7 +5930,7 @@ const Race = {
   events: [],            // 画面に出すできごと（ラップ・ファイナルラップ など）。90_game.js が読む
   doneT: 0,
 
-  // opts: { mode, cls, course, chars: [自分のキャラ, ...CPU], seed, playerIndex }
+  // opts: { mode, cls, course, chars: [自分のキャラ, ...CPU], seed, playerIndex, rule（バトルのルール 0/1） }
   // 通信対戦：opts.net = { humans: 人の数 H, me: 自分の番号 }。chars の 0〜H-1 が人（netController で動く）、のこりが CPU
   setup(opts) {
     this.mode = opts.mode || 'gp';
@@ -5033,6 +5973,7 @@ const Race = {
       k.human = human ? c : -1;
       if (!isP && !human) setupAI(k, this.rng, this.cls);
       if (isP) this.player = k;
+      if (this.mode === 'battle') { Battle.place(k, slot, n); this.karts.push(k); continue; }
       const back = 7 + slot * 4.2, side = (slot % 2 ? 1 : -1) * 2.6;
       const i = Track.wrap(-Math.round(back / Track.step));
       const p = Track.pointAt(i, side);
@@ -5044,6 +5985,7 @@ const Race = {
     }
     if (pIdx < 0 && !H) this.player = null;
     if (this.mode === 'ta' && this.player) { this.player.item = 'dash'; this.player.itemN = 3; }
+    if (this.mode === 'battle') Battle.init(opts);
     this.state = 'ready';
     this.cdT = 3; this.raceT = 0; this.stepN = 0; this.acc = 0; this.doneT = 0;
     Cam.snapNext = true;
@@ -5088,6 +6030,8 @@ const Race = {
       }
       return;
     }
+    // バトル：周回のかわりに ルールで進める（82_battle.js）
+    if (this.mode === 'battle') { Battle.step(dt); return; }
     if (this.state === 'race' || this.state === 'finish') this.raceT += dt;
     for (const k of this.karts) k.ctrl.fill(k, dt);
     for (const k of this.karts) kartStep(k, dt);
@@ -5252,6 +6196,7 @@ Object.assign(Race, {
       karts: K.map(snapKart),
       items: Items.list.map((it) => Object.assign({}, it, { owner: it.owner ? it.owner.id : -1, target: it.target ? it.target.id : -1 })),
       boxes: Track.boxes.map((b) => [b.gone, b.t]),
+      battle: this.mode === 'battle' ? Battle.save() : null,
     };
   },
   // 保存した状態にもどす（カートの物は 作りなおさず 中身だけ入れかえる。描くための前の位置もそろう）
@@ -5264,6 +6209,7 @@ Object.assign(Race, {
     Items.list.length = 0;
     for (const o of s.items) Items.list.push(Object.assign({}, o, { owner: K[o.owner] || null, target: o.target >= 0 ? K[o.target] : null }));
     s.boxes.forEach((b, i) => { if (Track.boxes[i]) { Track.boxes[i].gone = b[0]; Track.boxes[i].t = b[1]; } });
+    if (s.battle) Battle.load(s.battle);
   },
   // 状態のハッシュ（ずれの検出用。小数はビットのまま混ぜる）
   hashOf(s) {
@@ -5277,6 +6223,11 @@ Object.assign(Race, {
     mix(s.items.length);
     for (const it of s.items) { mix(it.x); mix(it.y); mix(it.z); mix(it.life); }
     for (const b of s.boxes) mix(b[0]);
+    // バトル：ふうせん・かけら・脱落と、とび散った かけら
+    if (s.battle) {
+      for (const k of s.karts) { mix(k.bal); mix(k.kira); mix(k.bOut); }
+      Battle.hashVals(s.battle, mix);
+    }
     return h >>> 0;
   },
 });
@@ -5290,6 +6241,254 @@ function simulate(seconds) {
     if (Race.state === 'done') break;
   }
 }
+
+// ===== 82_battle.js =====
+// バトル（Race.mode === 'battle'）：アリーナで アイテムを ぶつけあう。ルールは 2 つ
+//   0「ふうせん まもり」：みんな ふうせん 3 こ。当てられる・雲海に落ちると 1 こ われる。0 こで おうえん席へ。のこった 1 人の勝ち
+//                         （時間ぎれのときは ふうせんが多い人の勝ち）
+//   1「ほしのかけら あつめ」：空から ふってくる かけらを 拾う。当てられると 半分（5 こまで）が とび散る（落ちると なくなる）。時間ぎれで 多い人の勝ち
+// 状態はすべて Race と各カートの ただの値（k.bal / k.kira / k.bOut …）と Battle の値にある。
+// Race.save / Race.load（80_race.js）が Battle.save / Battle.load も呼ぶので、通信対戦の巻き戻しでも そろう
+// 乱数は Race.rng だけ。音・粒・画面の できごとは Race.replaying 中は出さない
+const BATTLE_RULES = [
+  { id: 'fusen', name: 'ふうせん まもり', short: 'ふうせん 3こ。ぜんぶ われたら おうえん席へ。さいごまで のこれ！', time: 150, bal: 3 },
+  { id: 'kira', name: 'ほしのかけら あつめ', short: 'ふってくる かけらを あつめよう。当てられると とび散るよ', time: 120 },
+];
+const KIRA = { field: 12, max: 26, every: 1.1, grab: 2.6 };
+
+const Battle = {
+  rule: 0,
+  timeLeft: 0,
+  over: 0,          // 1 = 決着した
+  overT: 0,         // 決着してからの秒
+  frags: [],        // ほしのかけら { x, y, z, vx, vy, vz, t, own }
+  spawnT: 0,
+  outN: 0,          // 脱落した人数
+  winner: -1,       // 勝った人（ひとりのとき。ひきわけは -2）
+  _prevSpin: [],    // ステップの中だけで使う（保存しない）
+
+  get def() { return BATTLE_RULES[this.rule]; },
+
+  // Race.setup から：カートを ならべる
+  place(k, slot, n) {
+    const [x, y, z, yaw] = Arena.spawnPos(slot, n);
+    k.x = x; k.y = y; k.z = z; k.yaw = yaw;
+    const i = Track.nearestBrute(x, z);
+    k.ti = i; k.safeI = i; k.prog = 0;
+    k.ox = k.x; k.oy = k.y; k.oz = k.z; k.oyaw = k.yaw;
+    k.rank = slot + 1;
+  },
+  // Race.setup のさいごに
+  init(opts) {
+    this.rule = opts.rule === 1 ? 1 : 0;
+    this.timeLeft = this.def.time;
+    this.over = 0; this.overT = 0; this.outN = 0; this.winner = -1;
+    this.frags = []; this.spawnT = 0;
+    for (const k of Race.karts) {
+      k.bal = this.rule === 0 ? this.def.bal : 0;
+      k.kira = 0; k.bOut = 0; k.bOutT = 0; k.bRes = 0; k.bPlace = 0; k.bHitN = 0;
+      if (k.ai) battleAiInit(k);
+    }
+    // かけら：はじめに少し まいておく
+    if (this.rule === 1) for (let i = 0; i < 8; i++) this.spawnFrag(true);
+    this.ranking();
+  },
+
+  // 1 ステップ（Race.fixedStep から。カウントダウンが おわったあと）
+  step(dt) {
+    const R = Race, K = R.karts;
+    if (R.state === 'race') {
+      R.raceT += dt;
+      this.timeLeft = Math.max(0, this.timeLeft - dt);
+    }
+    // 入力：脱落した人も 入力だけは読む（通信の入力の あわせのため）。CPU はバトル用の頭で
+    for (const k of K) {
+      if (k.ctrl.kind === 'cpu') { if (!k.bOut) battleAiFill(k, dt); }
+      else k.ctrl.fill(k, dt);
+    }
+    const act = [];
+    for (const k of K) if (!k.bOut) act.push(k);
+    const ps = this._prevSpin;
+    for (const k of act) ps[k.id] = k.spinT;
+    for (const k of act) kartStep(k, dt);
+    kartsCollide(act);
+    for (const k of act) if (!k.rescue) Items.boxes(k);
+    // くじの中身はバトル用の出やすさで 引きなおす（くじ箱にふれた そのステップだけ。roll がちょうど ROLL_T）
+    for (const k of act) if (k.roll === ROLL_T) k.rollItem = battleDrawItem(k);
+    Items.update(dt);
+    // 当てられた（スピンが はじまった）・落ちた
+    for (const k of act) {
+      if (k.spinT > ps[k.id] + 1e-4) this.onHit(k, false);
+      const res = k.rescue ? 1 : 0;
+      if (res && !k.bRes) this.onHit(k, true);
+      k.bRes = res;
+    }
+    if (this.rule === 1) this.updateFrags(dt, act);
+    this.ranking();
+    // 決着
+    if (!this.over && R.state === 'race') {
+      const alive = act.length;
+      if ((this.rule === 0 && alive <= 1) || this.timeLeft <= 0) this.finish();
+    }
+    if (this.over) {
+      this.overT += dt;
+      // 3 秒たったら おしまい（90_game.js が けっかへ）
+      if (this.overT > 3 && R.state !== 'done') { R.state = 'done'; for (const k of K) k.finished = true; }
+    }
+  },
+
+  // 当てられた（fall: 雲海に落ちた）
+  onHit(k, fall) {
+    if (this.over || Race.state !== 'race') return;
+    k.bHitN++;
+    const me = k === Race.player && !Race.replaying;
+    if (this.rule === 0) {
+      k.bal = Math.max(0, k.bal - 1);
+      if (!Race.replaying) {
+        Fx.burst(k.x, k.y + 2.4, k.z, hexToRgb(k.ch.ui), 16, 6);
+        if (me) Sound.play('hit');
+        Race.events.push({ kind: 'bpop', k: k.id, n: k.bal });
+      }
+      if (k.bal <= 0) this.eliminate(k);
+    } else {
+      const lose = Math.min(k.kira, 5, Math.max(1, Math.ceil(k.kira / 2)));
+      if (lose <= 0) return;
+      k.kira -= lose;
+      if (!fall) {
+        // まわりに とび散る（すぐには 拾えない）
+        const a0 = Race.rng() * TAU;
+        for (let i = 0; i < lose; i++) {
+          const a = a0 + i * TAU / lose, s = 5 + Race.rng() * 4;
+          this.frags.push({ x: k.x, y: k.y + 1.2, z: k.z, vx: Math.cos(a) * s, vy: 7 + Race.rng() * 3, vz: Math.sin(a) * s, t: 0, own: k.id });
+        }
+      }
+      if (!Race.replaying) { if (me) Sound.play('hit'); Race.events.push({ kind: 'bdrop', k: k.id, n: lose }); }
+    }
+  },
+  // 脱落：おうえん席へ
+  eliminate(k) {
+    k.bOut = 1; k.bOutT = Race.raceT; this.outN++;
+    k.rescue = null; k.spd = 0; k.vy = 0; k.ix = k.iz = 0; k.boostT = 0; k.starT = 0; k.spinT = 0; k.drift = 0;
+    k.item = null; k.itemN = 0; k.roll = 0;
+    const [x, y, z, yaw] = Arena.standPos(this.outN - 1);
+    k.x = x; k.y = y; k.z = z; k.yaw = yaw; k.grounded = true;
+    k.ox = x; k.oy = y; k.oz = z; k.oyaw = yaw;
+    if (!Race.replaying) Race.events.push({ kind: 'bout', k: k.id });
+  },
+  finish() {
+    this.over = 1; this.overT = 0;
+    // 勝った人：いちばん上の順位（同じ数が ほかにもいれば ひきわけ）
+    const top = Race.karts.filter((k) => k.bPlace === 1);
+    this.winner = top.length === 1 ? top[0].id : -2;
+    if (!Race.replaying) Race.events.push({ kind: 'bend', k: this.winner });
+  },
+
+  // ---- ほしのかけら ----
+  spawnFrag(now) {
+    const N = Arena.nav;
+    if (!N || !N.n) return;
+    const i = Math.floor(Race.rng() * N.n);
+    const x = N.X[i] + (Race.rng() - 0.5) * 3, z = N.Z[i] + (Race.rng() - 0.5) * 3;
+    const y = (arenaH(x, z) ?? N.Y[i]) + (now ? 0.6 : 14);
+    this.frags.push({ x, y, z, vx: 0, vy: now ? 0 : -0.5, vz: 0, t: 0, own: -1 });
+  },
+  updateFrags(dt, act) {
+    const F = this.frags;
+    if (Race.state === 'race') {
+      this.spawnT += dt;
+      if (this.spawnT > KIRA.every) {
+        this.spawnT = 0;
+        if (F.length < KIRA.field) this.spawnFrag(false);
+      }
+    }
+    for (let n = F.length - 1; n >= 0; n--) {
+      const f = F[n];
+      f.t += dt;
+      // 動く（重力・地面ではねる）
+      if (f.vy !== 0 || f.vx !== 0 || f.vz !== 0) {
+        f.vy -= KART.G * 0.6 * dt;
+        if (f.vy < -14) f.vy = -14;
+        const nx = f.x + f.vx * dt, nz = f.z + f.vz * dt;
+        const h = arenaH(nx, nz);
+        // 高い段差には 当たって止まる
+        if (h !== null && h > f.y - 0.2 + 0.6) { f.vx *= -0.3; f.vz *= -0.3; }
+        else { f.x = nx; f.z = nz; }
+        f.y += f.vy * dt;
+        const g = arenaH(f.x, f.z);
+        if (g !== null && f.y <= g + 0.6 && f.y > g - 1.5 && f.vy <= 0) {
+          f.y = g + 0.6;
+          if (f.vy < -4) { f.vy = -f.vy * 0.35; f.vx *= 0.6; f.vz *= 0.6; }
+          else { f.vy = 0; f.vx *= 0.5; f.vz *= 0.5; if (Math.abs(f.vx) + Math.abs(f.vz) < 0.3) f.vx = f.vz = 0; }
+        }
+        if (f.y < Track.minY - 12) { F.splice(n, 1); continue; }
+        // かべ・さく・柱の中に入らない（カートが とれなくなるので 外へ おし出す）
+        for (const c of Track.colliders) {
+          const ex = f.x - c.x, ez = f.z - c.z, rr = c.r + 0.9;
+          if (ex * ex + ez * ez < rr * rr && f.y > c.y - 1 && f.y < c.y + c.h + 0.6) { const d = Math.hypot(ex, ez) || 1; f.x = c.x + ex / d * rr; f.z = c.z + ez / d * rr; }
+        }
+      } else {
+        // 床がなくなっていたら（ありえないが念のため）落とす
+        if (arenaH(f.x, f.z) === null) f.vy = -0.01;
+      }
+      // 拾う
+      if (f.t < 0.45 || Race.state !== 'race') continue;
+      for (const k of act) {
+        if (k.rescue || (f.own === k.id && f.t < 1.2)) continue;
+        const dx = k.x - f.x, dz = k.z - f.z, dy = k.y + 0.6 - f.y;
+        if (dx * dx + dz * dz < KIRA.grab * KIRA.grab && Math.abs(dy) < 2) {
+          k.kira++;
+          F.splice(n, 1);
+          if (!Race.replaying) {
+            if (k === Race.player) Sound.play('itembox', 0.7);
+            Fx.burst(f.x, f.y, f.z, [1, 0.9, 0.5], 6, 3);
+          }
+          break;
+        }
+      }
+    }
+    if (F.length > KIRA.max) F.splice(0, F.length - KIRA.max);
+  },
+
+  // 順位：ふうせん（脱落した人は あとで脱落したほうが上）／かけらの数。同じ数は 同じ表示順位（bPlace）
+  ranking() {
+    const K = Race.karts;
+    const score = (k) => this.rule === 0 ? (k.bOut ? -1000 + k.bOutT : k.bal * 1000) : k.kira;
+    const arr = K.slice().sort((a, b) => (score(b) - score(a)) || (a.id - b.id));
+    arr.forEach((k, i) => {
+      k.rank = i + 1;
+      k.bPlace = i > 0 && score(arr[i - 1]) === score(k) ? arr[i - 1].bPlace : i + 1;
+    });
+  },
+
+  // ---- 保存（通信対戦の巻き戻し用）----
+  save() {
+    return {
+      rule: this.rule, timeLeft: this.timeLeft, over: this.over, overT: this.overT, spawnT: this.spawnT, outN: this.outN, winner: this.winner,
+      frags: this.frags.map((f) => Object.assign({}, f)),
+    };
+  },
+  load(s) {
+    this.rule = s.rule; this.timeLeft = s.timeLeft; this.over = s.over; this.overT = s.overT; this.spawnT = s.spawnT; this.outN = s.outN; this.winner = s.winner;
+    this.frags = s.frags.map((f) => Object.assign({}, f));
+  },
+  // ハッシュに まぜる値
+  hashVals(s, mix) {
+    mix(s.timeLeft); mix(s.outN); mix(s.frags.length);
+    for (const f of s.frags) { mix(f.x); mix(f.y); mix(f.z); }
+  },
+};
+// バトルの くじ：ころころ玉が いちばん出やすい。下の順位ほど ねらいぼし・バリアが出やすい（r: 0 = 1位、1 = 最下位）
+function battleDrawItem(k) {
+  const n = Race.karts.length, r = n > 1 ? (k.rank - 1) / (n - 1) : 0;
+  const o = { dash: 0.12, ball: 0.42 - 0.08 * r, trap: 0.2 - 0.06 * r, star: k.rank === 1 ? 0 : 0.08 + 0.12 * r, barrier: 0.08 + 0.1 * r };
+  let sum = 0;
+  for (const key of ITEM_KEYS) sum += o[key];
+  let x = Race.rng() * sum;
+  for (const key of ITEM_KEYS) { x -= o[key]; if (x <= 0) return key; }
+  return 'ball';
+}
+// '#ff9a4a' → [r, g, b]（0〜1）
+function hexToRgb(s) { const v = parseInt(s.slice(1), 16); return [((v >> 16) & 255) / 255, ((v >> 8) & 255) / 255, (v & 255) / 255]; }
 
 // ===== 85_draw.js =====
 // カートを描く・見た目の動き（物理には影響しない。Math.random を使ってよいのはここと粒子だけ）
@@ -5735,7 +6934,7 @@ const Net = {
   myId: 0,
   peers: [],           // {id, pc, dc, open, rtt, lastRx, cf, cfAt}
   players: [],         // へやの人 [{id, char}]
-  cfg: { course: 0, cls: 1, cpu: true },
+  cfg: { course: 0, cls: 1, cpu: true, mode: 'race', rule: 0, arena: ARENA_LIST[0] }, // mode: race | battle（82_battle.js）
   racing: false, raceNo: 0, ids: [], startMsg: null,
   invite: null,        // ホストがまねき中の 接続
   testDelay: 0, testJitter: 0, // テスト用：送るのを わざと遅らせる（ミリ秒）
@@ -5861,10 +7060,14 @@ const Net = {
     if (!peer.dc || peer.dc.readyState !== 'open') return;
     const s = JSON.stringify(m);
     if (this.testDelay || this.testJitter) {
-      // テスト用：遅らせる（順番はくずさない）
+      // テスト用：遅らせる（順番はくずさない。タイマーは順番どおりに来ないことがあるので、列にためて 古い順に送る）
       const now = performance.now();
       peer.sendAt = Math.max(peer.sendAt, now + this.testDelay + Math.random() * this.testJitter);
-      setTimeout(() => { try { if (peer.dc.readyState === 'open') peer.dc.send(s); } catch (e) { /* なにもしない */ } }, peer.sendAt - now);
+      (peer.sendQ || (peer.sendQ = [])).push([peer.sendAt, s]);
+      setTimeout(() => {
+        const Q = peer.sendQ, t = performance.now();
+        while (Q.length && Q[0][0] <= t + 1) { const m = Q.shift()[1]; try { if (peer.dc.readyState === 'open') peer.dc.send(m); } catch (e) { /* なにもしない */ } }
+      }, peer.sendAt - now);
     } else peer.dc.send(s);
   },
   broadcast(m, except) { for (const p of this.peers) if (p !== except && p.open) this.send(p, m); },
@@ -5979,7 +7182,7 @@ const Net = {
     const humans = this.players.slice().sort((a, b) => a.id - b.id);
     const m = {
       t: 'start', r: this.raceNo + 1, seed: (Math.floor(Math.random() * 0x7fffffff) | 1),
-      course: this.cfg.course, cls: this.cfg.cls, cpu: this.cfg.cpu,
+      course: this.cfg.course, cls: this.cfg.cls, cpu: this.cfg.cpu, mode: this.cfg.mode, rule: this.cfg.rule, arena: this.cfg.arena,
       ids: humans.map((p) => p.id), chars: humans.map((p) => p.char),
     };
     this.broadcast(m);
@@ -5997,15 +7200,16 @@ const Net = {
     Game.mode = 'net';
     Game.char = m.chars[me];
     NetSim.init(H, me);
-    Race.setup({ mode: 'gp', cls: m.cls, course: m.course, chars, seed: m.seed, net: { humans: H, me } });
+    const bt = m.mode === 'battle', course = bt ? m.arena : m.course;
+    Race.setup({ mode: bt ? 'battle' : 'gp', rule: m.rule, cls: m.cls, course, chars, seed: m.seed, net: { humans: H, me } });
     // カウントダウンは すぐ始める（はじめの 2.6 秒は カメラの まわりこみ。どの端末でも同じフレーム数）
     Race.state = 'countdown'; Race.cdT = 3 + NET_INTRO; Race.lastCd = 4;
-    Game.course = m.course; Game.cls = m.cls;
+    Game.course = course; Game.cls = m.cls;
     Game.newRecord = null;
     NetUI.hide();
     setState('intro');
     Music.setStyle({ bpm: 150, key: 0 });
-    if (COURSE_BGM[m.course]) BgmTrack.play(COURSE_BGM[m.course]); else BgmTrack.stop(); // コースの曲
+    if (COURSE_BGM[course]) BgmTrack.play(COURSE_BGM[course]); else BgmTrack.stop(); // コースの曲
   },
   // 頭の上に出す名前
   nameOf(k) {
@@ -6121,14 +7325,21 @@ font-family:"Hiragino Maru Gothic ProN","Hiragino Kaku Gothic ProN","BIZ UDPGoth
       CHARS.forEach((c, i) => { grid += `<button data-a="char" data-v="${i}" class="${i === myChar ? 'on' : ''}"><span class="dot" style="background:${c.ui}"></span>${E(c.name)}</button>`; });
       const cfg = Net.cfg;
       const dis = host ? '' : 'disabled';
+      const bt = cfg.mode === 'battle';
       let courses = '';
-      COURSES.forEach((c, i) => { if (c) courses += `<button data-a="course" data-v="${i}" class="${cfg.course === i ? 'on' : ''}" ${dis}>${E(c.name)}</button>`; });
+      COURSES.forEach((c, i) => { if (c && !c.arena) courses += `<button data-a="course" data-v="${i}" class="${cfg.course === i ? 'on' : ''}" ${dis}>${E(c.name)}</button>`; });
+      // バトル：アリーナとルール
+      let arenas = '', rules = '';
+      ARENA_LIST.forEach((i) => { arenas += `<button data-a="arena" data-v="${i}" class="${cfg.arena === i ? 'on' : ''}" ${dis}>${E(COURSES[i].name)}</button>`; });
+      BATTLE_RULES.forEach((r, i) => { rules += `<button data-a="rule" data-v="${i}" class="${cfg.rule === i ? 'on' : ''}" ${dis}>${E(r.name)}</button>`; });
+      const modes = `<button data-a="mode" data-v="race" class="${bt ? '' : 'on'}" ${dis}>レース</button><button data-a="mode" data-v="battle" class="${bt ? 'on' : ''}" ${dis}>バトル</button>`;
       let cls = '';
       CLASSES.forEach((c, i) => { cls += `<button data-a="cls" data-v="${i}" class="${cfg.cls === i ? 'on' : ''}" ${dis}>${E(c.name)}</button>`; });
       const cpu = `<button data-a="cpu" data-v="1" class="${cfg.cpu ? 'on' : ''}" ${dis}>あり</button><button data-a="cpu" data-v="0" class="${cfg.cpu ? '' : 'on'}" ${dis}>なし</button>`;
       h = top('へや（' + Net.players.length + '人）', 'leave') + `<div class="cols">
 <div class="col"><div style="margin-bottom:4px">${pls}</div><div class="step" style="margin-bottom:4px">キャラを えらぶ</div><div class="grid">${grid}</div></div>
-<div class="col"><div class="row"><span class="lab">コース</span>${courses}</div>
+<div class="col"><div class="row"><span class="lab">あそびかた</span>${modes}</div>
+${bt ? `<div class="row"><span class="lab">ルール</span>${rules}</div><div class="row"><span class="lab">アリーナ</span>${arenas}</div>` : `<div class="row"><span class="lab">コース</span>${courses}</div>`}
 <div class="row"><span class="lab">むずかしさ</span>${cls}</div>
 <div class="row"><span class="lab">CPU</span>${cpu}</div>
 ${host ? `<button class="main" data-a="start" ${Net.players.length < 2 ? 'disabled' : ''}>スタート！</button>${Net.players.length < NET_MAX ? '<button data-a="invite">もうひとり まねく</button>' : ''}`
@@ -6231,6 +7442,9 @@ ${host ? `<button class="main" data-a="start" ${Net.players.length < 2 ? 'disabl
         break;
       }
       case 'course': Net.cfg.course = +v; Net.sendLobby(); this.render(); break;
+      case 'mode': Net.cfg.mode = v; Net.sendLobby(); this.render(); break;
+      case 'rule': Net.cfg.rule = +v; Net.sendLobby(); this.render(); break;
+      case 'arena': Net.cfg.arena = +v; Net.sendLobby(); this.render(); break;
       case 'cls': Net.cfg.cls = +v; Net.sendLobby(); this.render(); break;
       case 'cpu': Net.cfg.cpu = v === '1'; Net.sendLobby(); this.render(); break;
       case 'start': if (Net.players.length >= 2) Net.hostStart(); break;
@@ -6280,6 +7494,437 @@ function drawNetStatus(W, H, fs) {
   if (NetSim.stallT > 0.4) txt('ともだちを まっています…', W / 2, H * 0.2, fs * 1.1, '#fff', 'center');
 }
 
+// ===== 89_battle_ui.js =====
+// バトルの画面：ルール選び・アリーナ選び・HUD・けっか・3D の ふうせん と ほしのかけら
+// 90_game.js からは ここの関数を呼ぶだけ（バトル専用の描画は ここにまとめる）
+// 進み方：タイトル →「バトル」→ ルール（とCPUのつよさ）→ アリーナ → キャラ → スタート
+const BattleUI = {
+  rule: 0, arena: 0, rows: 3, sel: 0, selT: 0,
+  // セーブ（kart-save の battle：{ 'アリーナid-ルール': { win, play } }）
+  rec(id, rule) {
+    if (!Save.data.battle) Save.data.battle = {};
+    const key = id + '-' + rule;
+    if (!Save.data.battle[key]) Save.data.battle[key] = { win: 0, play: 0 };
+    return Save.data.battle[key];
+  },
+};
+// タイトルで「バトル」を えらんだとき（前回の えらびを 読む）
+function openBattleMenu() {
+  const L = Save.data.last || {};
+  BattleUI.rule = L.bRule === 1 ? 1 : 0;
+  BattleUI.arena = clamp(L.bArena | 0, 0, ARENA_LIST.length - 1);
+  Game.mode = 'battle';
+  setState('bRule'); Game.sel = BattleUI.rule;
+  BattleUI.selT = 0;
+  startBattleDemo();
+}
+
+// ---------------- はじめる ----------------
+function startBattle() {
+  Save.data.last.char = Game.char; Save.data.last.cls = Game.cls;
+  Save.data.last.bRule = BattleUI.rule; Save.data.last.bArena = BattleUI.arena; Save.write();
+  Game.cup = null;
+  Game.course = ARENA_LIST[BattleUI.arena];
+  const chars = [Game.char];
+  for (let c = 0; c < CHARS.length; c++) if (c !== Game.char) chars.push(c);
+  Race.setup({ mode: 'battle', rule: BattleUI.rule, cls: Game.cls, course: Game.course, chars, playerIndex: 0 });
+  Game.newRecord = null; Game.bSaved = false;
+  setState('intro');
+  Music.setStyle({ bpm: 156, key: 2 });
+  BgmTrack.stop();
+}
+// うしろで CPU だけのバトル（ルール・アリーナ選びの背景）
+function startBattleDemo() {
+  const chars = [0, 1, 2, 3, 4, 5, 6, 7];
+  Game.course = ARENA_LIST[BattleUI.arena];
+  Race.setup({ mode: 'battle', rule: 1, cls: 1, course: Game.course, chars, playerIndex: -1, seed: 4321 + Math.floor(Math.random() * 1000) });
+  Race.startNow();
+  Game.demoT = 0; Game.demoK = 0;
+  Music.setStyle({ bpm: 132, key: -2 });
+}
+function battleIntroText() {
+  return BATTLE_RULES[Battle.rule].name + '　' + Race.cls.name + (Race.net ? '' : '　CPU 7人');
+}
+// カメラで追うカート：自分が脱落したら、のこっている いちばん上の人
+function battleViewKart() {
+  const P = Race.player;
+  if (!P || !P.bOut) return P;
+  let best = null;
+  for (const k of Race.karts) if (!k.bOut && (!best || k.rank < best.rank)) best = k;
+  return best || P;
+}
+
+// ---------------- ルール・アリーナ選び ----------------
+function updateBattleSel(S, dt) {
+  const U = BattleUI;
+  if (S === 'bRule') {
+    let r = Game.sel;
+    if (Input.upP) r = (r + 2) % 3;
+    if (Input.downP) r = (r + 1) % 3;
+    if (r !== Game.sel) { Game.sel = r; Sound.play('cursor'); }
+    let ok = Input.okP;
+    if (Game.sel === 2 && (Input.leftP || Input.rightP)) { Game.cls = (Game.cls + (Input.leftP ? 2 : 1)) % 3; Sound.play('cursor'); }
+    if (Input.tapP) for (const m of menuRects) if (hitRect(m)) {
+      if (m.cls !== undefined) { Game.cls = m.cls; Game.sel = 2; Sound.play('cursor'); }
+      else if (m.i === Game.sel) ok = true;
+      else { Game.sel = m.i; Sound.play('cursor'); }
+    }
+    if (Game.sel < 2) U.rule = Game.sel;
+    if (ok) {
+      Sound.play('select');
+      if (Game.sel === 2) Game.cls = (Game.cls + 1) % 3;
+      else { setState('bArena'); Game.sel = U.arena; }
+    }
+    if (Input.backP) { setState('title'); Game.sel = 3; startDemo(); }
+  } else if (S === 'bArena') {
+    const n = ARENA_LIST.length;
+    let c = U.arena;
+    if (Input.upP) c = (c + n - 1) % n;
+    if (Input.downP) c = (c + 1) % n;
+    let ok = Input.okP;
+    if (Input.tapP) for (const m of menuRects) if (m.i >= 0 && hitRect(m)) { if (m.i === c) ok = true; else c = m.i; }
+    if (c !== U.arena) { U.arena = c; U.selT = 0; Sound.play('cursor'); }
+    U.selT += dt;
+    if (U.selT > 0.35 && Course.id !== ARENA_LIST[U.arena]) startBattleDemo();
+    if (ok) { Sound.play('select'); setState('chars'); Game.sel = Game.char; }
+    if (Input.backP) { setState('bRule'); Game.sel = U.rule; }
+  }
+  // うしろのバトルが おわったら やりなおす
+  if (Race.mode === 'battle' && !Race.player && Race.state === 'done') startBattleDemo();
+}
+function drawBattleSel(W, H, fs, small) {
+  const S = Input.safe, U = BattleUI;
+  hud.fillStyle = 'rgba(20,30,60,.25)'; hud.fillRect(0, 0, W, H);
+  menuRects.length = 0;
+  if (Game.state === 'bRule') {
+    txt('バトル：ルールをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
+    const bw = Math.min(520, W * 0.7), bh = small ? 62 : 80, x = W / 2 - bw / 2;
+    BATTLE_RULES.forEach((r, i) => {
+      const y = S.t + (small ? 48 : 64) + i * (bh + 8), on = i === Game.sel;
+      panel(x, y, bw, bh, 16, on ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.6)', on ? '#fff' : 'rgba(255,255,255,.4)');
+      // ルールの絵
+      if (i === 0) drawBalloonIcon(x + 30, y + bh / 2, bh * 0.36, '#ff7593');
+      else drawFragIcon(x + 30, y + bh / 2, bh * 0.36);
+      txt(r.name, x + 60, y + bh * 0.32, fs * 1.05, on ? '#22305a' : '#fff', 'left', on ? null : undefined);
+      txtFit(r.short, x + 60, y + bh * 0.7, fs * 0.68, bw - 72, on ? '#55628a' : '#e8f0ff', 'left', null);
+      menuRects.push({ x, y, w: bw, h: bh, i });
+    });
+    // CPU のつよさ
+    const y = S.t + (small ? 48 : 64) + 2 * (bh + 8), on = Game.sel === 2;
+    panel(x, y, bw, small ? 40 : 48, 14, on ? 'rgba(255,209,102,.35)' : 'rgba(30,50,100,.5)', on ? '#fff' : 'rgba(255,255,255,.3)');
+    txt('CPUの つよさ', x + 14, y + (small ? 20 : 24), fs * 0.8, '#fff', 'left');
+    const cw = (bw - 150) / 3;
+    CLASSES.forEach((c, i) => {
+      const bx = x + 140 + i * cw, by = y + 5, bh2 = (small ? 40 : 48) - 10, sel = Game.cls === i;
+      panel(bx, by, cw - 6, bh2, bh2 / 2, sel ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', sel ? '#fff' : 'rgba(255,255,255,.4)');
+      txt(c.name, bx + (cw - 6) / 2, by + bh2 / 2 + 1, fs * 0.75, sel ? '#22305a' : '#fff', 'center', sel ? null : undefined);
+      menuRects.push({ x: bx, y: by, w: cw - 6, h: bh2, i: 2, cls: i });
+    });
+    txt(Input.touchMode ? 'もういちど タップで けってい' : '↑↓ でえらぶ　←→ つよさ　Enter でけってい　Esc でもどる', W / 2, H - S.b - 14, fs * 0.65, '#fff', 'center');
+  } else {
+    txt('バトル：アリーナをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
+    const n = ARENA_LIST.length, top = S.t + (small ? 46 : 60), bh = small ? 44 : 56;
+    const lw = Math.min(320, (W - S.l - S.r) * 0.42), lx = Math.max(S.l + 12, W / 2 - lw - 10);
+    for (let r = 0; r < n; r++) {
+      const y = top + r * (bh + 6), on = r === U.arena;
+      panel(lx, y, lw, bh, 14, on ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', on ? '#fff' : 'rgba(255,255,255,.4)');
+      txtFit(COURSES[ARENA_LIST[r]].name, lx + 14, y + bh / 2 + 1, fs * 0.95, lw - 24, on ? '#22305a' : '#fff', 'left', on ? null : undefined);
+      menuRects.push({ x: lx, y, w: lw, h: bh, i: r });
+    }
+    const px = lx + lw + 14, pw = Math.min(300, W - S.r - px - 12), py = top, ph = Math.min(H - S.b - top - 30, small ? 270 : 330);
+    if (pw > 120) {
+      const def = COURSES[ARENA_LIST[U.arena]];
+      panel(px, py, pw, ph, 16);
+      txtFit(def.short, px + 12, py + 20, fs * 0.66, pw - 24, '#fff', 'left');
+      const rec = BattleUI.rec(def.id, U.rule);
+      txtFit(BATTLE_RULES[U.rule].name + '　かち ' + rec.win + ' / ' + rec.play + ' かい', px + 12, py + 20 + fs * 1.1, fs * 0.62, pw - 24, '#ffd166', 'left');
+      const ms = Math.min(pw - 24, ph - fs * 2.6 - 12);
+      if (ms > 40) drawArenaMap(def, px + pw / 2 - ms / 2, py + fs * 2.4 + 6, ms, false);
+    }
+    txt(Input.touchMode ? 'もういちど タップで けってい' : '↑↓ でえらぶ　Enter / X でけってい', W / 2, H - S.b - 14, fs * 0.65, '#fff', 'center');
+  }
+  backBtn(W, H);
+}
+
+// アリーナの形（上から。北が上で、ミニマップと同じ向き）。karts = true で カートの点も
+function drawArenaMap(def, x, y, size, karts, alpha = 1) {
+  let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+  for (const p of def.pieces) {
+    const r = p.k === 'sec' ? p.r1 : Math.hypot(p.hw, p.hd);
+    x0 = Math.min(x0, p.x - r); x1 = Math.max(x1, p.x + r); z0 = Math.min(z0, p.z - r); z1 = Math.max(z1, p.z + r);
+  }
+  const sc = (size - 8) / Math.max(x1 - x0, z1 - z0);
+  const cx = x + size / 2, cy = y + size / 2, mx = (x0 + x1) / 2, mz = (z0 + z1) / 2;
+  const M = (wx, wz) => [cx - (wx - mx) * sc, cy - (wz - mz) * sc];
+  hud.save();
+  hud.globalAlpha = alpha;
+  const lo = Track.def === def ? Track.minY : 0, hi = def.hiY ?? 3;
+  for (const p of def.pieces) {
+    const h = p.k === 'ramp' ? (p.y0 + p.y1) / 2 : p.y;
+    const t = clamp((h - lo) / Math.max(1, hi - lo), 0, 1);
+    hud.fillStyle = p.dash ? '#ffb347' : p.ice ? '#cfeeff' : p.k === 'ramp' ? '#ffd166' : `rgb(${(200 + 40 * t) | 0},${(210 + 30 * t) | 0},${(235 + 15 * t) | 0})`;
+    hud.beginPath();
+    if (p.k === 'sec') {
+      const [px, py] = M(p.x, p.z);
+      if (p.full) { hud.arc(px, py, p.r1 * sc, 0, TAU); if (p.r0 > 0.5) hud.arc(px, py, p.r0 * sc, TAU, 0, true); }
+      else { hud.arc(px, py, p.r1 * sc, p.a0 + Math.PI, p.a1 + Math.PI); hud.arc(px, py, p.r0 * sc, p.a1 + Math.PI, p.a0 + Math.PI, true); hud.closePath(); }
+    } else {
+      [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([a, b], i) => {
+        const lx = a * p.hw, lz = b * p.hd;
+        const [px, py] = M(p.x + lx * p.rc - lz * p.rs, p.z + lx * p.rs + lz * p.rc);
+        if (i === 0) hud.moveTo(px, py); else hud.lineTo(px, py);
+      });
+      hud.closePath();
+    }
+    hud.fill('evenodd');
+    hud.lineWidth = 1; hud.strokeStyle = 'rgba(40,50,90,.5)'; hud.stroke();
+  }
+  if (karts && Track.def === def) {
+    // くじ箱
+    for (const b of Track.boxes) { if (b.gone > 0) continue; const [px, py] = M(b.x, b.z); hud.fillStyle = '#ffd166'; hud.fillRect(px - 1.5, py - 1.5, 3, 3); }
+    if (Battle.rule === 1) for (const f of Battle.frags) { const [px, py] = M(f.x, f.z); hud.fillStyle = '#b98cff'; hud.fillRect(px - 1.5, py - 1.5, 3, 3); }
+    const P = Race.player;
+    for (const k of Race.karts) {
+      if (k.bOut || k === P) continue;
+      const [px, py] = M(k.x, k.z);
+      hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(px, py, 3.5, 0, TAU); hud.fill();
+      hud.lineWidth = 1.5; hud.strokeStyle = '#22305a'; hud.stroke();
+    }
+    if (P && !P.bOut) {
+      const [px, py] = M(P.x, P.z);
+      hud.translate(px, py); hud.rotate(-P.yaw);
+      hud.fillStyle = '#ffd166'; hud.strokeStyle = '#22305a'; hud.lineWidth = 2;
+      hud.beginPath(); hud.moveTo(0, -7); hud.lineTo(5, 5); hud.lineTo(-5, 5); hud.closePath(); hud.fill(); hud.stroke();
+    }
+  }
+  hud.restore();
+}
+
+// ---------------- HUD の絵 ----------------
+function drawBalloonIcon(x, y, s, col, empty) {
+  hud.save();
+  hud.lineWidth = Math.max(1.5, s * 0.1);
+  hud.strokeStyle = empty ? 'rgba(255,255,255,.5)' : '#22305a';
+  hud.beginPath(); hud.moveTo(x, y + s * 0.5); hud.quadraticCurveTo(x - s * 0.15, y + s * 0.8, x, y + s * 1.0); hud.stroke();
+  hud.beginPath(); hud.ellipse(x, y, s * 0.4, s * 0.5, 0, 0, TAU);
+  hud.fillStyle = empty ? 'rgba(30,50,100,.35)' : col; hud.fill(); hud.stroke();
+  if (!empty) { hud.fillStyle = 'rgba(255,255,255,.7)'; hud.beginPath(); hud.ellipse(x - s * 0.14, y - s * 0.2, s * 0.08, s * 0.14, -0.4, 0, TAU); hud.fill(); }
+  hud.restore();
+}
+function drawFragIcon(x, y, s) {
+  hud.save();
+  hud.translate(x, y);
+  hud.lineWidth = Math.max(1.5, s * 0.08); hud.strokeStyle = '#22305a';
+  const g = hud.createLinearGradient(0, -s * 0.5, 0, s * 0.5);
+  g.addColorStop(0, '#fff6b0'); g.addColorStop(0.5, '#b98cff'); g.addColorStop(1, '#7fe6ff');
+  hud.fillStyle = g;
+  hud.beginPath(); hud.moveTo(0, -s * 0.55); hud.lineTo(s * 0.38, -s * 0.1); hud.lineTo(0, s * 0.55); hud.lineTo(-s * 0.38, -s * 0.1); hud.closePath();
+  hud.fill(); hud.stroke();
+  hud.beginPath(); hud.moveTo(-s * 0.38, -s * 0.1); hud.lineTo(s * 0.38, -s * 0.1); hud.stroke();
+  hud.restore();
+}
+const fmtClock = (t) => { const s = Math.ceil(Math.max(0, t)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+
+function drawBattleHud(W, H, fs, small, intro) {
+  const S = Input.safe, P = Race.player;
+  if (!P) return;
+  const pad = small ? 8 : 14, L = S.l + pad, T0 = S.t + pad, B = Battle;
+  // アイテム枠
+  const ib = small ? 56 : 72;
+  if (!P.bOut) {
+    panel(L, T0, ib, ib, 14, 'rgba(255,255,255,.35)', '#fff');
+    if (P.roll > 0) {
+      const k = ITEM_KEYS[Math.floor(Game.time * 14) % ITEM_KEYS.length];
+      drawItemIcon(k, L + ib / 2, T0 + ib / 2, ib * 0.9);
+      if (Math.floor(Game.time * 14) !== Game.lastRollTick) { Game.lastRollTick = Math.floor(Game.time * 14); Sound.play('roll'); }
+    } else if (P.item) {
+      drawItemIcon(P.item, L + ib / 2, T0 + ib / 2, ib * 0.9);
+      if (P.itemN > 1) txt('×' + P.itemN, L + ib - 4, T0 + ib - 8, fs * 0.8, '#fff', 'right');
+    }
+  }
+  // 自分の ふうせん／かけら
+  const sx = L + ib + 14;
+  if (B.rule === 0) {
+    const s = small ? 22 : 28;
+    for (let i = 0; i < BATTLE_RULES[0].bal; i++) drawBalloonIcon(sx + s * 0.5 + i * s * 1.0, T0 + s * 0.7, s, P.ch.ui, i >= P.bal);
+  } else {
+    drawFragIcon(sx + 14, T0 + 20, small ? 30 : 38);
+    txt('×' + P.kira, sx + 34, T0 + 22, fs * 1.4, '#fff', 'left');
+  }
+  // 時間と のこり人数
+  const tl = B.timeLeft, warn = tl < 10.5 && !B.over, ty = T0 + (Race.net ? 24 : 16); // 通信のときは上に「つうしん」の文字
+  txt(fmtClock(tl), W / 2, ty, fs * (warn ? 1.6 : 1.3), warn && Game.time % 0.5 < 0.25 ? '#ff8a7a' : '#fff', 'center');
+  if (B.rule === 0) {
+    const alive = Race.karts.filter((k) => !k.bOut).length;
+    txt('のこり ' + alive + '人', W / 2, ty + fs * 1.4, fs * 0.8, '#ffd166', 'center');
+  } else {
+    txt(P.bPlace + 'い', W / 2, ty + fs * 1.4, fs * 0.9, P.bPlace === 1 ? '#ffd166' : '#fff', 'center');
+  }
+  // ミニマップ
+  const ms = small ? 104 : 150;
+  const mx = W - S.r - pad - ms - (Input.touchMode ? 0 : 0), my = T0 + (small ? 42 : 54);
+  rrect(mx - 4, my - 4, ms + 8, ms + 8, 12); hud.fillStyle = 'rgba(30,50,100,.35)'; hud.fill();
+  drawArenaMap(Track.def, mx, my, ms, true, 0.95);
+  // みんなの ようす（左。順位の順）
+  const rows = Race.karts.slice().sort((a, b) => a.rank - b.rank);
+  const rh = small ? 14 : 17, ry = T0 + ib + 10, rw = small ? 120 : 150;
+  panel(L - 4, ry - 4, rw, rows.length * rh + 8, 8, 'rgba(30,50,100,.35)', null);
+  rows.forEach((k, i) => {
+    const y = ry + i * rh + rh / 2, me = k === P;
+    hud.globalAlpha = k.bOut ? 0.45 : 1;
+    hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(L + 6, y, rh * 0.3, 0, TAU); hud.fill();
+    txtFit((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, L + 16, y + 1, rh * 0.72, rw - 58, me ? '#ffd166' : '#fff', 'left');
+    if (B.rule === 0) {
+      if (k.bOut) txt('アウト', L + rw - 10, y + 1, rh * 0.7, '#ccd', 'right');
+      else for (let b = 0; b < k.bal; b++) { hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(L + rw - 12 - b * (rh * 0.75), y, rh * 0.3, 0, TAU); hud.fill(); hud.lineWidth = 1; hud.strokeStyle = '#fff'; hud.stroke(); }
+    } else txt(String(k.kira), L + rw - 12, y + 1, rh * 0.8, me ? '#ffd166' : '#fff', 'right');
+    hud.globalAlpha = 1;
+  });
+  // カウントダウン
+  if (Race.state === 'countdown') {
+    const c = Math.ceil(Race.cdT), f = Race.cdT - Math.floor(Race.cdT);
+    const sz = (small ? 80 : 120) * (0.8 + f * 0.4);
+    if (c <= 3 && c >= 1) txt(String(c), W / 2, H * 0.36, sz, ['#ff8a7a', '#ffd166', '#8ee06a'][3 - c] || '#fff', 'center', '#22305a');
+    if (Race.cdT > 1.0) txt(B.rule === 0 ? 'ふうせんを まもりながら、アイテムを当てよう！' : 'ほしのかけらを たくさん あつめよう！', W / 2, H * 0.52, fs * 0.8, '#fff', 'center');
+  } else if (Race.state === 'race' && Race.raceT < 1.0) {
+    txt('バトル スタート！', W / 2, H * 0.36, (small ? 48 : 72) * (1 + (1 - Race.raceT) * 0.2), '#ffd166', 'center', '#22305a');
+  }
+  // できごと
+  let my2 = H * 0.3;
+  for (const m of Game.msg) {
+    const a = clamp(Math.min(m.t * 6, (m.dur - m.t) * 3), 0, 1);
+    hud.globalAlpha = a;
+    txt(m.text, W / 2, my2, fs * 1.7, m.col, 'center', '#22305a');
+    hud.globalAlpha = 1;
+    my2 += fs * 2.1;
+  }
+  // 脱落して 見ているとき・決着
+  if (B.over) {
+    const w = B.winner >= 0 ? Race.karts[B.winner] : null;
+    const t = w ? (w === P ? 'やったね！ かち！' : w.ch.name + ' の かち！') : 'ひきわけ！';
+    txt('そこまで！', W / 2, H * 0.5, fs * 2.2, '#ffd166', 'center', '#22305a');
+    txt(t, W / 2, H * 0.5 + fs * 2.4, fs * 1.3, '#fff', 'center');
+  } else if (P.bOut) {
+    const v = battleViewKart();
+    txt('おうえん中…', W / 2, H * 0.62, fs * 1.3, '#fff', 'center');
+    if (v && v !== P) txt(v.ch.name + ' を見ています', W / 2, H * 0.62 + fs * 1.4, fs * 0.8, '#e8f0ff', 'center');
+  }
+  if (Race.net) { drawNameTags(W, H); drawNetStatus(W, H, fs); }
+  if (!P.bOut && (Input.touchMode || (Input.hasTouch && !Input.padOn && Input.keys.size === 0))) drawTouchUI(intro);
+  else if (P.bOut && (Input.touchMode || Input.hasTouch)) {
+    // ポーズのボタンだけ
+    const b = Input.btns.pause;
+    if (b) { hud.globalAlpha = 0.6; hud.beginPath(); hud.arc(b.x, b.y, b.r, 0, TAU); hud.fillStyle = 'rgba(30,50,100,.6)'; hud.fill(); hud.lineWidth = 3; hud.strokeStyle = '#fff'; hud.stroke(); hud.globalAlpha = 1; txt(b.label, b.x, b.y + 1, 14, '#fff', 'center'); }
+  }
+}
+
+// できごと（90_game.js の 'race' の中から 1 つずつ）
+function battleEvent(e) {
+  const P = Race.player, k = Race.karts[e.k];
+  if (e.kind === 'bpop' && k === P) showMsg(e.n > 0 ? 'ふうせんが われた！ のこり ' + e.n : 'ふうせんが ぜんぶ われた…', 1.6, '#ff8a7a');
+  else if (e.kind === 'bout' && k !== P && k) showMsg(k.ch.name + ' アウト！', 1.4, '#cfe0ff');
+  else if (e.kind === 'bout' && k === P) { showMsg('おうえん席へ…', 2, '#cfe0ff'); }
+  else if (e.kind === 'bdrop' && k === P) showMsg('かけらを ' + e.n + 'こ おとした！', 1.5, '#ff8a7a');
+  else if (e.kind === 'bend') {
+    Sound.play(e.k === (P ? P.id : -9) ? 'goal' : 'lose');
+    Music.setStyle({ bpm: 120, key: 0 });
+    if (!Race.net && !Game.bSaved && P) {
+      Game.bSaved = true;
+      const r = BattleUI.rec(Course.id, Battle.rule);
+      r.play++;
+      if (e.k === P.id) r.win++;
+      Save.write();
+    }
+  }
+}
+
+// ---------------- けっか ----------------
+function drawBattleResults(W, H, fs, small) {
+  const S = Input.safe, P = Race.player, B = Battle;
+  hud.fillStyle = 'rgba(20,30,60,.35)'; hud.fillRect(0, 0, W, H);
+  const pw = Math.min(480, W * 0.58), x0 = S.l + 16 + Math.max(0, (W - S.l - S.r - 32 - pw - Math.min(260, W * 0.3)) / 2);
+  txt('バトルの けっか', x0 + pw / 2, S.t + 24, fs * 1.3, '#ffd166', 'center');
+  const rh = small ? (H - S.t - S.b - 60) / 8 : 34, y0 = S.t + 44;
+  const arr = Race.karts.slice().sort((a, b) => a.rank - b.rank);
+  arr.forEach((k, i) => {
+    if (Game.stT < i * 0.08) return;
+    const y = y0 + i * rh, me = k === P;
+    panel(x0, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
+    const c = me ? '#22305a' : '#fff', st = me ? null : undefined;
+    txt(k.bPlace + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, c, 'left', st);
+    hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
+    txt((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
+    let sc;
+    if (B.rule === 0) sc = k.bOut ? fmtClock(k.bOutT) + ' で アウト' : 'ふうせん ' + k.bal + 'こ';
+    else sc = 'かけら ' + k.kira + 'こ';
+    txt(sc, x0 + pw - 12, y + rh / 2 - 1, fs * 0.8, c, 'right', st);
+  });
+  const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
+  const msg = P.bPlace === 1 ? (B.winner === P.id ? 'やったね！ かち！' : 'ひきわけ！') : P.bPlace <= 3 ? P.bPlace + 'い！ おしい！' : 'つぎは かとう！';
+  txt(msg, mx, S.t + 70, fs * 1.0, '#fff', 'center');
+  txt(BATTLE_RULES[B.rule].name, mx, S.t + 44, fs * 0.7, '#ffd166', 'center');
+  drawMenu(Race.net ? netResultsMenu() : MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
+}
+
+// ---------------- 3D：ふうせん と ほしのかけら ----------------
+const BattleModels = { balloon: null, string: null, frag: null };
+function buildBattleModels() {
+  if (BattleModels.balloon || !R.ok) return;
+  {
+    const g = new Geo();
+    g.sphere(T(0, 0.62, 0, 0.5, 0.62, 0.5), (p) => mixc([0.82, 0.82, 0.82], [1, 1, 1], clamp(p[1] * 0.5 + 0.5, 0, 1)), 12, 8);
+    g.sphere(T(-0.17, 0.85, 0.36, 0.09, 0.14, 0.05), [1.6, 1.6, 1.6], 5, 3); // てかり（色をかけても 白っぽく）
+    g.cyl(T(0, -0.02, 0, 0.09, 0.1, 0.09), [0.8, 0.8, 0.8], 6, { top: 0.3 });
+    BattleModels.balloon = g.mesh();
+  }
+  BattleModels.string = new Geo().cyl(T(0, 0, 0, 0.025, 1, 0.025), [0.95, 0.95, 0.9], 4).mesh();
+  {
+    const g = new Geo();
+    const c = (p) => mixc(hex(0x7fe6ff), hex(0xfff6b0), clamp(p[1] * 0.8 + 0.5, 0, 1));
+    g.sphere(T(0, 0, 0, 0.42, 0.62, 0.42), c, 4, 2, { flat: true });
+    g.sphere(T(0, 0, 0, 0.3, 0.3, 0.3, 0.4), hex(0xb98cff), 4, 2, { flat: true });
+    BattleModels.frag = g.mesh();
+  }
+}
+const _btint = [1, 1, 1];
+function drawBattleWorld(t) {
+  if (Race.mode !== 'battle') return;
+  buildBattleModels();
+  const B = Battle;
+  if (B.rule === 0) {
+    for (const k of Race.karts) {
+      if (k.bOut || k.bal <= 0) continue;
+      // 当たった直後は 点める（カートと同じ）
+      if (k.hitCool > 0 && k.spinT <= 0 && Math.floor(t * 16) % 2 === 0 && R.pass !== 'shadow') continue;
+      const p = kartPos(k);
+      const fx = Math.sin(p[3]), fz = Math.cos(p[3]), rx = -fz, rz = fx;
+      const c = hexToRgb(k.ch.ui);
+      _btint[0] = c[0] * 1.1; _btint[1] = c[1] * 1.1; _btint[2] = c[2] * 1.1;
+      for (let i = 0; i < k.bal; i++) {
+        const side = (i - (k.bal - 1) / 2) * 0.75;
+        const bob = Math.sin(t * 2.4 + i * 1.7 + k.id) * 0.1;
+        const bx = p[0] - fx * 1.05 + rx * side, bz = p[2] - fz * 1.05 + rz * side, by = p[1] + 2.0 + bob + Math.abs(side) * -0.15;
+        drawMesh(BattleModels.balloon, Tt(bx, by, bz, 1, 1, 1, t * 0.5 + i, Math.sin(t * 1.7 + i) * 0.12, side * 0.2), _btint);
+        // ひも（カートのうしろから ふうせんの下へ）
+        const ax = p[0] - fx * 0.75, ay = p[1] + 0.75, az = p[2] - fz * 0.75;
+        drawMesh(BattleModels.string, alignY([ax, ay, az], [bx - ax, by - ay, bz - az], 1, Math.hypot(bx - ax, by - ay, bz - az), 1));
+      }
+    }
+  } else {
+    for (const f of B.frags) {
+      const s = f.t < 0.3 ? f.t / 0.3 : 1;
+      drawMesh(BattleModels.frag, Tt(f.x, f.y + Math.sin(t * 3 + f.x) * 0.12, f.z, s, s, s, t * 2 + f.z), WHITE, 0.35);
+    }
+  }
+}
+function drawBattleGlows(t) {
+  if (Race.mode !== 'battle' || Battle.rule !== 1) return;
+  for (const f of Battle.frags) {
+    Sprites.add(f.x, f.y, f.z, 1.5, 1, 0.75, 0.6, 1, 0.45);
+    if (f.vy === 0) drawShadow(f.x, f.y - 0.6, f.z, 0.5, 0.25);
+  }
+}
+
 // ===== 90_game.js =====
 // ゲーム全体の進行（タイトル → キャラ選び → 難しさ → コース → スタート → レース → 結果）・画面の文字・メインループ
 const hud = hudCanvas.getContext('2d');
@@ -6307,9 +7952,9 @@ const Save = {
 Save.load();
 
 const Game = {
-  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | cupEnd | net（通信対戦のへや。88_net.js の HTML 画面）
+  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | cupEnd | net（通信対戦のへや。88_net.js の HTML 画面）| bRule / bArena（バトルのルール・アリーナ選び。89_battle_ui.js）
   time: 0, stT: 0,
-  mode: 'gp',       // gp | ta | net
+  mode: 'gp',       // gp | ta | net | battle
   char: Save.data.last.char || 0,
   cls: Save.data.last.cls ?? 1,
   course: 0,
@@ -6330,6 +7975,7 @@ function showMsg(text, dur = 1.6, col = '#fff') { Game.msg.push({ text, t: 0, du
 // ---------------- タイトルの背景：CPU だけのレース ----------------
 function startDemo() {
   const chars = [0, 1, 2, 3, 4, 5, 6, 7];
+  if (COURSES[Game.course] && COURSES[Game.course].arena) Game.course = COURSE_LIST[0]; // バトルのアリーナでは レースのデモをしない
   Race.setup({ mode: 'demo', cls: 1, course: Game.course, chars, seed: 12345 + Math.floor(Math.random() * 1000) });
   Race.startNow();
   Game.demoT = 0; Game.demoK = 0;
@@ -6337,6 +7983,7 @@ function startDemo() {
 }
 // ほんとうのレースを始める
 function startRace() {
+  if (Game.mode === 'battle') { startBattle(); return; } // バトル（89_battle_ui.js）
   Save.data.last.char = Game.char; Save.data.last.cls = Game.cls; Save.write();
   if (Game.cup) Game.course = Game.cup.list[Game.cup.idx];
   const chars = [Game.char];
@@ -6356,6 +8003,7 @@ const MENUS = {
     { id: 'gp', label: () => 'グランプリ' },
     { id: 'ta', label: () => 'タイムアタック' },
     { id: 'net', label: () => 'ともだちと たいせん' },
+    { id: 'battle', label: () => 'バトル' },
     { id: 'settings', label: () => 'せってい' },
   ],
   settings: [
@@ -6457,6 +8105,7 @@ function update(dt) {
     const id = menuInput(MENUS.title);
     if (id === 'gp' || id === 'ta') { Game.mode = id; setState('chars'); Game.sel = Game.char; }
     else if (id === 'net') { setState('net'); NetUI.show('home'); }
+    else if (id === 'battle') openBattleMenu();
     else if (id === 'settings') setState('settings');
   } else if (S === 'settings') {
     const id = menuInput(MENUS.settings);
@@ -6464,8 +8113,9 @@ function update(dt) {
     else if (id === 'sfx') Sound.setSfx(!Sound.sfxOn);
     else if (id === 'auto') setAutoAccel(!Input.autoAccel);
     else if (id === 'quality') Perf.cycle();
-    else if (id === 'back' || Input.backP) { setState('title'); Game.sel = 3; }
+    else if (id === 'back' || Input.backP) { setState('title'); Game.sel = 4; }
   } else if (S === 'chars') updateChars();
+  else if (S === 'bRule' || S === 'bArena') updateBattleSel(S, dt);
   else if (S === 'class') {
     const n = CLASSES.length;
     if (Input.upP || Input.leftP) { Game.cls = (Game.cls + n - 1) % n; Sound.play('cursor'); }
@@ -6503,6 +8153,7 @@ function update(dt) {
       if (e.kind === 'lap') showMsg('ラップ ' + Race.player.lap + ' / ' + Race.laps, 1.6);
       if (e.kind === 'final') showMsg('ファイナルラップ！', 2.2, '#ffd166');
       if (e.kind === 'goal') { showMsg('ゴール！', 3, '#ffd166'); if (!Race.net) saveRecords(); }
+      if (Race.mode === 'battle') battleEvent(e);
     }
     Race.events.length = 0;
     if (Race.state === 'race' && Race.raceT < 0.05 && Race.player && Race.player.startDash === 1) { showMsg('スタートダッシュ！', 1.4, '#8fd3ff'); Race.player.startDash = 2; }
@@ -6529,7 +8180,7 @@ function update(dt) {
     if (Game.stT < 0.8) return;
     const id = menuInput(Game.cup ? MENUS.cupResults : MENUS.results);
     if (id === 'retry') startRace();
-    else if (id === 'chars') { setState('chars'); Game.sel = Game.char; startDemo(); }
+    else if (id === 'chars') { setState('chars'); Game.sel = Game.char; if (Game.mode === 'battle') startBattleDemo(); else startDemo(); }
     else if (id === 'title') goTitle();
     else if (id === 'cupnext') {
       if (Game.cup.idx < Game.cup.list.length - 1) { Game.cup.idx++; startRace(); } else setState('cupEnd');
@@ -6554,8 +8205,11 @@ function updateChars() {
   let ok = Input.okP;
   if (Input.tapP) for (const r of menuRects) if (hitRect(r)) { if (r.i === c) ok = true; else c = r.i; }
   if (c !== Game.char) { Game.char = c; Sound.play('cursor'); }
-  if (ok) { Sound.play('select'); setState(Game.mode === 'gp' ? 'class' : 'course'); }
-  if (Input.backP) { setState('title'); Game.sel = Game.mode === 'ta' ? 1 : 0; }
+  if (ok) { Sound.play('select'); if (Game.mode === 'battle') startBattle(); else setState(Game.mode === 'gp' ? 'class' : 'course'); }
+  if (Input.backP) {
+    if (Game.mode === 'battle') { setState('bArena'); Game.sel = BattleUI.arena; return; }
+    setState('title'); Game.sel = Game.mode === 'ta' ? 1 : 0;
+  }
 }
 
 // 記録：タイムアタックのベスト、グランプリのいちばんよい順位
@@ -6579,7 +8233,7 @@ function saveRecords() {
 // ---------------- カメラ ----------------
 function updateCamera(dt) {
   const S = Game.state;
-  const K = Race.player;
+  const K = Race.mode === 'battle' ? battleViewKart() : Race.player;
   if (S === 'chars' || S === 'class' || S === 'course') {
     // キャラ選び：スタートの近くの台の上で、えらんだカートがくるくる回る
     const p = previewPos();
@@ -6633,6 +8287,7 @@ function drawWorld() {
     drawKart(k, t);
     drawRescue(k, t);
   }
+  if (Race.mode === 'battle') drawBattleWorld(t);
 }
 function render() {
   if (!R.ok) return;
@@ -6642,6 +8297,7 @@ function render() {
   const S = Game.state, t = Game.time;
   if (!(S === 'chars' || S === 'class' || S === 'course')) for (const k of Race.karts) drawKartFx(k, t);
   drawItemGlows(t);
+  if (Race.mode === 'battle') drawBattleGlows(t);
   Fx.draw();
   setBlend(false);
 }
@@ -6786,22 +8442,23 @@ function drawHud() {
   else if (S === 'chars') drawChars(W, H, fs, small);
   else if (S === 'class') drawClass(W, H, fs, small);
   else if (S === 'course') drawCourseSel(W, H, fs, small);
+  else if (S === 'bRule' || S === 'bArena') drawBattleSel(W, H, fs, small);
   else if (S === 'intro') {
     const k = clamp(Game.stT * 3, 0, 1);
     hud.globalAlpha = k;
     panel(W / 2 - 170, H * 0.18, 340, 64, 20, 'rgba(255,255,255,.9)', '#ffd166');
     txt(Course.def.name, W / 2, H * 0.18 + 24, fs * 1.2, '#22305a', 'center', null);
-    txt(Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
+    txt(Race.mode === 'battle' ? battleIntroText() : Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
     hud.globalAlpha = 1;
-    drawRaceHud(W, H, fs, small, true);
+    (Race.mode === 'battle' ? drawBattleHud : drawRaceHud)(W, H, fs, small, true);
   } else if (S === 'race' || S === 'pause') {
-    drawRaceHud(W, H, fs, small, false);
+    (Race.mode === 'battle' ? drawBattleHud : drawRaceHud)(W, H, fs, small, false);
     if (S === 'pause') {
       hud.fillStyle = 'rgba(20,30,60,.45)'; hud.fillRect(0, 0, W, H);
       txt('ポーズ', W / 2, H * 0.22, fs * 1.6, '#fff', 'center');
       drawMenu(MENUS.pause, W / 2, H * 0.32, Math.min(300, W * 0.6), fs);
     }
-  } else if (S === 'results') drawResults(W, H, fs, small);
+  } else if (S === 'results') (Race.mode === 'battle' ? drawBattleResults : drawResults)(W, H, fs, small);
   else if (S === 'cupEnd') drawCupEnd(W, H, fs, small);
   // S === 'net' のときは HTML の画面（88_net.js）が上にかぶさるので、ここでは描かない
 }
@@ -6837,7 +8494,7 @@ function weightBars(c, x, y, w, fs) {
 
 function drawChars(W, H, fs, small) {
   const S = Input.safe;
-  txt(Game.mode === 'ta' ? 'タイムアタック：キャラをえらぶ' : 'キャラをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
+  txt(Game.mode === 'ta' ? 'タイムアタック：キャラをえらぶ' : Game.mode === 'battle' ? 'バトル：キャラをえらぶ' : 'キャラをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
   const c = CHARS[Game.char];
   // 右の説明
   const pw = Math.min(280, W * 0.32), px = W - S.r - pw - 12, py = S.t + 48;
@@ -7151,7 +8808,7 @@ function stepFrame(dt) {
   else if (Race.player && Race.player.ctrl.poll) Race.player.ctrl.poll();
   update(dt);
   const S = Game.state;
-  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'cupEnd' || S === 'chars' || S === 'class' || S === 'course' || S === 'net';
+  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'cupEnd' || S === 'chars' || S === 'class' || S === 'course' || S === 'net' || S === 'bRule' || S === 'bArena';
   // 通信対戦は 88_net.js の NetSim.tick が進める（入力のやりとり・巻き戻し・時間あわせ）。ポーズ中も止めない
   if (netRace) { if (S === 'intro' || S === 'race' || S === 'pause' || S === 'results') NetSim.tick(dt); }
   else if (run && Race.state !== 'idle') Race.update(dt);
@@ -7180,7 +8837,7 @@ function boot() {
   startDemo();
   window.KART = {
     Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, BgmTrack, Engine, CHARS, CLASSES, Save, Items, debug,
-    Net, NetSim, NetCode, NetUI,
+    Net, NetSim, NetCode, NetUI, Battle, Arena, BattleUI, ARENA_LIST,
     simulate, startRace, startDemo, goTitle, setState, startCup, COURSES, COURSE_LIST, setupAI,
     renderOnly() { render(); drawHud(); }, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）

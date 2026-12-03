@@ -318,7 +318,7 @@ const Net = {
   myId: 0,
   peers: [],           // {id, pc, dc, open, rtt, lastRx, cf, cfAt}
   players: [],         // へやの人 [{id, char}]
-  cfg: { course: 0, cls: 1, cpu: true },
+  cfg: { course: 0, cls: 1, cpu: true, mode: 'race', rule: 0, arena: ARENA_LIST[0] }, // mode: race | battle（82_battle.js）
   racing: false, raceNo: 0, ids: [], startMsg: null,
   invite: null,        // ホストがまねき中の 接続
   testDelay: 0, testJitter: 0, // テスト用：送るのを わざと遅らせる（ミリ秒）
@@ -444,10 +444,14 @@ const Net = {
     if (!peer.dc || peer.dc.readyState !== 'open') return;
     const s = JSON.stringify(m);
     if (this.testDelay || this.testJitter) {
-      // テスト用：遅らせる（順番はくずさない）
+      // テスト用：遅らせる（順番はくずさない。タイマーは順番どおりに来ないことがあるので、列にためて 古い順に送る）
       const now = performance.now();
       peer.sendAt = Math.max(peer.sendAt, now + this.testDelay + Math.random() * this.testJitter);
-      setTimeout(() => { try { if (peer.dc.readyState === 'open') peer.dc.send(s); } catch (e) { /* なにもしない */ } }, peer.sendAt - now);
+      (peer.sendQ || (peer.sendQ = [])).push([peer.sendAt, s]);
+      setTimeout(() => {
+        const Q = peer.sendQ, t = performance.now();
+        while (Q.length && Q[0][0] <= t + 1) { const m = Q.shift()[1]; try { if (peer.dc.readyState === 'open') peer.dc.send(m); } catch (e) { /* なにもしない */ } }
+      }, peer.sendAt - now);
     } else peer.dc.send(s);
   },
   broadcast(m, except) { for (const p of this.peers) if (p !== except && p.open) this.send(p, m); },
@@ -562,7 +566,7 @@ const Net = {
     const humans = this.players.slice().sort((a, b) => a.id - b.id);
     const m = {
       t: 'start', r: this.raceNo + 1, seed: (Math.floor(Math.random() * 0x7fffffff) | 1),
-      course: this.cfg.course, cls: this.cfg.cls, cpu: this.cfg.cpu,
+      course: this.cfg.course, cls: this.cfg.cls, cpu: this.cfg.cpu, mode: this.cfg.mode, rule: this.cfg.rule, arena: this.cfg.arena,
       ids: humans.map((p) => p.id), chars: humans.map((p) => p.char),
     };
     this.broadcast(m);
@@ -580,15 +584,16 @@ const Net = {
     Game.mode = 'net';
     Game.char = m.chars[me];
     NetSim.init(H, me);
-    Race.setup({ mode: 'gp', cls: m.cls, course: m.course, chars, seed: m.seed, net: { humans: H, me } });
+    const bt = m.mode === 'battle', course = bt ? m.arena : m.course;
+    Race.setup({ mode: bt ? 'battle' : 'gp', rule: m.rule, cls: m.cls, course, chars, seed: m.seed, net: { humans: H, me } });
     // カウントダウンは すぐ始める（はじめの 2.6 秒は カメラの まわりこみ。どの端末でも同じフレーム数）
     Race.state = 'countdown'; Race.cdT = 3 + NET_INTRO; Race.lastCd = 4;
-    Game.course = m.course; Game.cls = m.cls;
+    Game.course = course; Game.cls = m.cls;
     Game.newRecord = null;
     NetUI.hide();
     setState('intro');
     Music.setStyle({ bpm: 150, key: 0 });
-    if (COURSE_BGM[m.course]) BgmTrack.play(COURSE_BGM[m.course]); else BgmTrack.stop(); // コースの曲
+    if (COURSE_BGM[course]) BgmTrack.play(COURSE_BGM[course]); else BgmTrack.stop(); // コースの曲
   },
   // 頭の上に出す名前
   nameOf(k) {
@@ -704,14 +709,21 @@ font-family:"Hiragino Maru Gothic ProN","Hiragino Kaku Gothic ProN","BIZ UDPGoth
       CHARS.forEach((c, i) => { grid += `<button data-a="char" data-v="${i}" class="${i === myChar ? 'on' : ''}"><span class="dot" style="background:${c.ui}"></span>${E(c.name)}</button>`; });
       const cfg = Net.cfg;
       const dis = host ? '' : 'disabled';
+      const bt = cfg.mode === 'battle';
       let courses = '';
-      COURSES.forEach((c, i) => { if (c) courses += `<button data-a="course" data-v="${i}" class="${cfg.course === i ? 'on' : ''}" ${dis}>${E(c.name)}</button>`; });
+      COURSES.forEach((c, i) => { if (c && !c.arena) courses += `<button data-a="course" data-v="${i}" class="${cfg.course === i ? 'on' : ''}" ${dis}>${E(c.name)}</button>`; });
+      // バトル：アリーナとルール
+      let arenas = '', rules = '';
+      ARENA_LIST.forEach((i) => { arenas += `<button data-a="arena" data-v="${i}" class="${cfg.arena === i ? 'on' : ''}" ${dis}>${E(COURSES[i].name)}</button>`; });
+      BATTLE_RULES.forEach((r, i) => { rules += `<button data-a="rule" data-v="${i}" class="${cfg.rule === i ? 'on' : ''}" ${dis}>${E(r.name)}</button>`; });
+      const modes = `<button data-a="mode" data-v="race" class="${bt ? '' : 'on'}" ${dis}>レース</button><button data-a="mode" data-v="battle" class="${bt ? 'on' : ''}" ${dis}>バトル</button>`;
       let cls = '';
       CLASSES.forEach((c, i) => { cls += `<button data-a="cls" data-v="${i}" class="${cfg.cls === i ? 'on' : ''}" ${dis}>${E(c.name)}</button>`; });
       const cpu = `<button data-a="cpu" data-v="1" class="${cfg.cpu ? 'on' : ''}" ${dis}>あり</button><button data-a="cpu" data-v="0" class="${cfg.cpu ? '' : 'on'}" ${dis}>なし</button>`;
       h = top('へや（' + Net.players.length + '人）', 'leave') + `<div class="cols">
 <div class="col"><div style="margin-bottom:4px">${pls}</div><div class="step" style="margin-bottom:4px">キャラを えらぶ</div><div class="grid">${grid}</div></div>
-<div class="col"><div class="row"><span class="lab">コース</span>${courses}</div>
+<div class="col"><div class="row"><span class="lab">あそびかた</span>${modes}</div>
+${bt ? `<div class="row"><span class="lab">ルール</span>${rules}</div><div class="row"><span class="lab">アリーナ</span>${arenas}</div>` : `<div class="row"><span class="lab">コース</span>${courses}</div>`}
 <div class="row"><span class="lab">むずかしさ</span>${cls}</div>
 <div class="row"><span class="lab">CPU</span>${cpu}</div>
 ${host ? `<button class="main" data-a="start" ${Net.players.length < 2 ? 'disabled' : ''}>スタート！</button>${Net.players.length < NET_MAX ? '<button data-a="invite">もうひとり まねく</button>' : ''}`
@@ -814,6 +826,9 @@ ${host ? `<button class="main" data-a="start" ${Net.players.length < 2 ? 'disabl
         break;
       }
       case 'course': Net.cfg.course = +v; Net.sendLobby(); this.render(); break;
+      case 'mode': Net.cfg.mode = v; Net.sendLobby(); this.render(); break;
+      case 'rule': Net.cfg.rule = +v; Net.sendLobby(); this.render(); break;
+      case 'arena': Net.cfg.arena = +v; Net.sendLobby(); this.render(); break;
       case 'cls': Net.cfg.cls = +v; Net.sendLobby(); this.render(); break;
       case 'cpu': Net.cfg.cpu = v === '1'; Net.sendLobby(); this.render(); break;
       case 'start': if (Net.players.length >= 2) Net.hostStart(); break;

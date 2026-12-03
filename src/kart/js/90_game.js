@@ -24,9 +24,9 @@ const Save = {
 Save.load();
 
 const Game = {
-  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | cupEnd | net（通信対戦のへや。88_net.js の HTML 画面）
+  state: 'title',   // title | settings | chars | class | course | intro | race | pause | results | cupEnd | net（通信対戦のへや。88_net.js の HTML 画面）| bRule / bArena（バトルのルール・アリーナ選び。89_battle_ui.js）
   time: 0, stT: 0,
-  mode: 'gp',       // gp | ta | net
+  mode: 'gp',       // gp | ta | net | battle
   char: Save.data.last.char || 0,
   cls: Save.data.last.cls ?? 1,
   course: 0,
@@ -47,6 +47,7 @@ function showMsg(text, dur = 1.6, col = '#fff') { Game.msg.push({ text, t: 0, du
 // ---------------- タイトルの背景：CPU だけのレース ----------------
 function startDemo() {
   const chars = [0, 1, 2, 3, 4, 5, 6, 7];
+  if (COURSES[Game.course] && COURSES[Game.course].arena) Game.course = COURSE_LIST[0]; // バトルのアリーナでは レースのデモをしない
   Race.setup({ mode: 'demo', cls: 1, course: Game.course, chars, seed: 12345 + Math.floor(Math.random() * 1000) });
   Race.startNow();
   Game.demoT = 0; Game.demoK = 0;
@@ -54,6 +55,7 @@ function startDemo() {
 }
 // ほんとうのレースを始める
 function startRace() {
+  if (Game.mode === 'battle') { startBattle(); return; } // バトル（89_battle_ui.js）
   Save.data.last.char = Game.char; Save.data.last.cls = Game.cls; Save.write();
   if (Game.cup) Game.course = Game.cup.list[Game.cup.idx];
   const chars = [Game.char];
@@ -73,6 +75,7 @@ const MENUS = {
     { id: 'gp', label: () => 'グランプリ' },
     { id: 'ta', label: () => 'タイムアタック' },
     { id: 'net', label: () => 'ともだちと たいせん' },
+    { id: 'battle', label: () => 'バトル' },
     { id: 'settings', label: () => 'せってい' },
   ],
   settings: [
@@ -174,6 +177,7 @@ function update(dt) {
     const id = menuInput(MENUS.title);
     if (id === 'gp' || id === 'ta') { Game.mode = id; setState('chars'); Game.sel = Game.char; }
     else if (id === 'net') { setState('net'); NetUI.show('home'); }
+    else if (id === 'battle') openBattleMenu();
     else if (id === 'settings') setState('settings');
   } else if (S === 'settings') {
     const id = menuInput(MENUS.settings);
@@ -181,8 +185,9 @@ function update(dt) {
     else if (id === 'sfx') Sound.setSfx(!Sound.sfxOn);
     else if (id === 'auto') setAutoAccel(!Input.autoAccel);
     else if (id === 'quality') Perf.cycle();
-    else if (id === 'back' || Input.backP) { setState('title'); Game.sel = 3; }
+    else if (id === 'back' || Input.backP) { setState('title'); Game.sel = 4; }
   } else if (S === 'chars') updateChars();
+  else if (S === 'bRule' || S === 'bArena') updateBattleSel(S, dt);
   else if (S === 'class') {
     const n = CLASSES.length;
     if (Input.upP || Input.leftP) { Game.cls = (Game.cls + n - 1) % n; Sound.play('cursor'); }
@@ -220,6 +225,7 @@ function update(dt) {
       if (e.kind === 'lap') showMsg('ラップ ' + Race.player.lap + ' / ' + Race.laps, 1.6);
       if (e.kind === 'final') showMsg('ファイナルラップ！', 2.2, '#ffd166');
       if (e.kind === 'goal') { showMsg('ゴール！', 3, '#ffd166'); if (!Race.net) saveRecords(); }
+      if (Race.mode === 'battle') battleEvent(e);
     }
     Race.events.length = 0;
     if (Race.state === 'race' && Race.raceT < 0.05 && Race.player && Race.player.startDash === 1) { showMsg('スタートダッシュ！', 1.4, '#8fd3ff'); Race.player.startDash = 2; }
@@ -246,7 +252,7 @@ function update(dt) {
     if (Game.stT < 0.8) return;
     const id = menuInput(Game.cup ? MENUS.cupResults : MENUS.results);
     if (id === 'retry') startRace();
-    else if (id === 'chars') { setState('chars'); Game.sel = Game.char; startDemo(); }
+    else if (id === 'chars') { setState('chars'); Game.sel = Game.char; if (Game.mode === 'battle') startBattleDemo(); else startDemo(); }
     else if (id === 'title') goTitle();
     else if (id === 'cupnext') {
       if (Game.cup.idx < Game.cup.list.length - 1) { Game.cup.idx++; startRace(); } else setState('cupEnd');
@@ -271,8 +277,11 @@ function updateChars() {
   let ok = Input.okP;
   if (Input.tapP) for (const r of menuRects) if (hitRect(r)) { if (r.i === c) ok = true; else c = r.i; }
   if (c !== Game.char) { Game.char = c; Sound.play('cursor'); }
-  if (ok) { Sound.play('select'); setState(Game.mode === 'gp' ? 'class' : 'course'); }
-  if (Input.backP) { setState('title'); Game.sel = Game.mode === 'ta' ? 1 : 0; }
+  if (ok) { Sound.play('select'); if (Game.mode === 'battle') startBattle(); else setState(Game.mode === 'gp' ? 'class' : 'course'); }
+  if (Input.backP) {
+    if (Game.mode === 'battle') { setState('bArena'); Game.sel = BattleUI.arena; return; }
+    setState('title'); Game.sel = Game.mode === 'ta' ? 1 : 0;
+  }
 }
 
 // 記録：タイムアタックのベスト、グランプリのいちばんよい順位
@@ -296,7 +305,7 @@ function saveRecords() {
 // ---------------- カメラ ----------------
 function updateCamera(dt) {
   const S = Game.state;
-  const K = Race.player;
+  const K = Race.mode === 'battle' ? battleViewKart() : Race.player;
   if (S === 'chars' || S === 'class' || S === 'course') {
     // キャラ選び：スタートの近くの台の上で、えらんだカートがくるくる回る
     const p = previewPos();
@@ -350,6 +359,7 @@ function drawWorld() {
     drawKart(k, t);
     drawRescue(k, t);
   }
+  if (Race.mode === 'battle') drawBattleWorld(t);
 }
 function render() {
   if (!R.ok) return;
@@ -359,6 +369,7 @@ function render() {
   const S = Game.state, t = Game.time;
   if (!(S === 'chars' || S === 'class' || S === 'course')) for (const k of Race.karts) drawKartFx(k, t);
   drawItemGlows(t);
+  if (Race.mode === 'battle') drawBattleGlows(t);
   Fx.draw();
   setBlend(false);
 }
@@ -503,22 +514,23 @@ function drawHud() {
   else if (S === 'chars') drawChars(W, H, fs, small);
   else if (S === 'class') drawClass(W, H, fs, small);
   else if (S === 'course') drawCourseSel(W, H, fs, small);
+  else if (S === 'bRule' || S === 'bArena') drawBattleSel(W, H, fs, small);
   else if (S === 'intro') {
     const k = clamp(Game.stT * 3, 0, 1);
     hud.globalAlpha = k;
     panel(W / 2 - 170, H * 0.18, 340, 64, 20, 'rgba(255,255,255,.9)', '#ffd166');
     txt(Course.def.name, W / 2, H * 0.18 + 24, fs * 1.2, '#22305a', 'center', null);
-    txt(Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
+    txt(Race.mode === 'battle' ? battleIntroText() : Race.mode === 'ta' ? 'タイムアタック' : (Game.cup ? CUP.name + ' ' + (Game.cup.idx + 1) + '/' + Game.cup.list.length + '　' : '') + Race.cls.name + 'クラス　' + Race.laps + 'しゅう', W / 2, H * 0.18 + 48, fs * 0.75, '#55628a', 'center', null);
     hud.globalAlpha = 1;
-    drawRaceHud(W, H, fs, small, true);
+    (Race.mode === 'battle' ? drawBattleHud : drawRaceHud)(W, H, fs, small, true);
   } else if (S === 'race' || S === 'pause') {
-    drawRaceHud(W, H, fs, small, false);
+    (Race.mode === 'battle' ? drawBattleHud : drawRaceHud)(W, H, fs, small, false);
     if (S === 'pause') {
       hud.fillStyle = 'rgba(20,30,60,.45)'; hud.fillRect(0, 0, W, H);
       txt('ポーズ', W / 2, H * 0.22, fs * 1.6, '#fff', 'center');
       drawMenu(MENUS.pause, W / 2, H * 0.32, Math.min(300, W * 0.6), fs);
     }
-  } else if (S === 'results') drawResults(W, H, fs, small);
+  } else if (S === 'results') (Race.mode === 'battle' ? drawBattleResults : drawResults)(W, H, fs, small);
   else if (S === 'cupEnd') drawCupEnd(W, H, fs, small);
   // S === 'net' のときは HTML の画面（88_net.js）が上にかぶさるので、ここでは描かない
 }
@@ -554,7 +566,7 @@ function weightBars(c, x, y, w, fs) {
 
 function drawChars(W, H, fs, small) {
   const S = Input.safe;
-  txt(Game.mode === 'ta' ? 'タイムアタック：キャラをえらぶ' : 'キャラをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
+  txt(Game.mode === 'ta' ? 'タイムアタック：キャラをえらぶ' : Game.mode === 'battle' ? 'バトル：キャラをえらぶ' : 'キャラをえらぶ', W / 2, S.t + 24, fs * 1.1, '#fff', 'center');
   const c = CHARS[Game.char];
   // 右の説明
   const pw = Math.min(280, W * 0.32), px = W - S.r - pw - 12, py = S.t + 48;
@@ -868,7 +880,7 @@ function stepFrame(dt) {
   else if (Race.player && Race.player.ctrl.poll) Race.player.ctrl.poll();
   update(dt);
   const S = Game.state;
-  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'cupEnd' || S === 'chars' || S === 'class' || S === 'course' || S === 'net';
+  const run = S === 'title' || S === 'settings' || S === 'race' || S === 'results' || S === 'cupEnd' || S === 'chars' || S === 'class' || S === 'course' || S === 'net' || S === 'bRule' || S === 'bArena';
   // 通信対戦は 88_net.js の NetSim.tick が進める（入力のやりとり・巻き戻し・時間あわせ）。ポーズ中も止めない
   if (netRace) { if (S === 'intro' || S === 'race' || S === 'pause' || S === 'results') NetSim.tick(dt); }
   else if (run && Race.state !== 'idle') Race.update(dt);
@@ -897,7 +909,7 @@ function boot() {
   startDemo();
   window.KART = {
     Game, Race, Track, Course, Cam, Input, R, Perf, Sound, Music, BgmTrack, Engine, CHARS, CLASSES, Save, Items, debug,
-    Net, NetSim, NetCode, NetUI,
+    Net, NetSim, NetCode, NetUI, Battle, Arena, BattleUI, ARENA_LIST,
     simulate, startRace, startDemo, goTitle, setState, startCup, COURSES, COURSE_LIST, setupAI,
     renderOnly() { render(); drawHud(); }, kartPos, menuRects, makeKartInput, localController, cpuController, remoteController,
     // 入力を入れたまま 時間を進める（debug.manual = true のとき）
