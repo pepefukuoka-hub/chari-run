@@ -18,21 +18,24 @@ function setupAI(k, rng, cls) {
 const _al = { d: 0, u: 0 };
 function aiFill(k, dt) {
   const A = k.ai, I = k.inp, N = Track.N, st = Track.step;
-  I.item = false;
   if (Race.state === 'countdown') {
+    I.item = false;
     // スタートダッシュ：うまい CPU は「2」が消えるころに踏む
     const left = Race.cdT;
     I.accel = (A.startSkill < 0.5 && left < 0.9) || (A.startSkill >= 0.5 && left < 0.4) ? 1 : 0;
     I.steer = 0; I.brake = false; I.drift = false;
     return;
   }
+  Track.fixColliders(); // 飾りの当たる物も よける線にする（40_track.js）
   const i = k.ti;
   const sp = Math.max(0, k.spd);
   // 先の点をねらう（速いほど遠く）
   const look = Math.round(clamp(4 + sp * 0.4 - Math.abs(Track.curv[Track.wrap(i + 6)]) * 120, 4, 15) / st);
   const j = Track.wrap(i + look);
   const wob = Math.sin(k.prog * A.wobF + A.wobP) * A.wobA;
-  let off = Track.line[j] * Track.w[j] * A.lineK + wob;
+  // わたあめで 前が見えにくい：ふらふらする
+  const blind = k.candyT > 0 ? Math.sin(k.prog * 0.12 + A.wobP) * 2.4 : 0;
+  let off = Track.line[j] * Track.w[j] * A.lineK + wob + blind;
   // 前のカートをよける
   if (A.sideT > 0) A.sideT -= dt; else A.side = 0;
   Track.local(k.x, k.z, i, _al);
@@ -127,30 +130,73 @@ function aiFill(k, dt) {
 
   I.steer = steer; I.accel = accel; I.brake = brake; I.drift = drift;
   // ---- アイテム ----
-  if (k.item && !k.roll) {
-    A.itemWait -= dt;
-    if (A.itemWait <= 0 && aiWantsItem(k)) { I.item = true; A.itemWait = 0.8 + Race.rng() * 2.5; }
-  } else A.itemWait = 0.6 + Race.rng() * 2.0;
+  aiItem(k, A, I, dt);
+}
+
+// 自分のまわりの ようす：前（back = false）／うしろ（back = true）の 道のり minD〜maxD に いる人の数
+function aiNear(k, minD, maxD, back) {
+  let n = 0;
+  for (const o of Race.karts) {
+    if (o === k || o.rescue) continue;
+    const dp = back ? k.prog - o.prog : o.prog - k.prog;
+    if (dp > minD && dp < maxD) n++;
+  }
+  return n;
+}
+// 自分をねらって飛んでくる物があるか（ねらいぼし・うしろから来る玉・わたあめ）
+function aiThreat(k) {
+  for (const it of Items.list) {
+    if (it.owner === k) continue;
+    if (it.type === 'star' && it.target === k) return true;
+    if (it.type === 'ball' || it.type === 'candy') {
+      const dx = it.x - k.x, dz = it.z - k.z;
+      if (dx * dx + dz * dz < 18 * 18 && fromBehind(k, it)) return true;
+    }
+  }
+  return false;
+}
+function aiItem(k, A, I, dt) {
+  // うしろに持っている：守りながら、いいところで はなす
+  if (k.holdT > 0) {
+    A.holdLeft = (A.holdLeft || 0) - dt;
+    let release = A.holdLeft <= 0;
+    if (k.item === 'ball' || k.item === 'candy') release = release || aiNear(k, 4, 32, false) > 0;
+    if (k.item === 'trap') release = release || (aiNear(k, 3, 9, true) > 0 && A.holdLeft < 3);
+    I.item = !release;
+    if (release) A.itemWait = 0.5 + Race.rng() * 1.5;
+    return;
+  }
+  I.item = false;
+  if (!k.item || k.roll) { A.itemWait = 0.6 + Race.rng() * 2.0; return; }
+  // 飛んでくる物には バリアで そなえる
+  if (k.item === 'barrier' && aiThreat(k)) { I.item = true; return; }
+  A.itemWait -= dt;
+  if (A.itemWait > 0 || !aiWantsItem(k)) return;
+  I.item = true;
+  A.itemWait = 0.8 + Race.rng() * 2.5;
+  // 上の順位や うしろに人がいるときは、すぐ使わずに うしろに持って守る
+  A.holdLeft = 0;
+  if (ITEM_HOLD[k.item] && (k.rank <= 3 || aiNear(k, 2, 20, true) > 0) && Race.rng() < 0.7) A.holdLeft = 3 + Race.rng() * 6;
 }
 
 function aiWantsItem(k) {
   switch (k.item) {
-    case 'dash': return Math.abs(Track.curv[Track.wrap(k.ti + 15)]) < 0.02 || k.surf >= 2;
-    case 'ball': {
-      // 前の近くに だれかいる
-      for (const o of Race.karts) {
-        if (o === k) continue;
-        const dp = o.prog - k.prog;
-        if (dp > 3 && dp < 45) return true;
-      }
-      return Race.rng() < 0.01;
-    }
-    case 'trap': {
-      for (const o of Race.karts) { const dp = k.prog - o.prog; if (o !== k && dp > 2 && dp < 25) return true; }
-      return Race.rng() < 0.01;
-    }
+    case 'dash': case 'dash3': return (Math.abs(Track.curv[Track.wrap(k.ti + 15)]) < 0.02 || k.surf >= 2) && k.grounded;
+    case 'ball': case 'candy':
+      // 前の近くに だれかいる（うしろを守るために 持つことも ある。aiItem）
+      return aiNear(k, 3, k.item === 'candy' ? 55 : 45, false) > 0 || Race.rng() < 0.01;
+    case 'trap': return aiNear(k, 2, 25, true) > 0 || Race.rng() < 0.01;
+    case 'triple':
+      // まずは まわりに出して守る。投げるのは前に人がいるとき（最後の1つは 守りに のこす）
+      if (!k.orbitOn) return true;
+      return k.itemN > 1 && aiNear(k, 3, 35, false) > 0;
     case 'star': return k.rank > 1;
     case 'barrier': return Race.rng() < 0.02;
+    case 'rain': return k.rank > 1;
+    case 'warp':
+      // 地面の上で、先が ゆるいところで使う
+      if (!k.grounded || k.drift) return false;
+      return Math.abs(Track.curv[Track.wrap(k.ti + 4)]) < 0.03;
   }
   return true;
 }

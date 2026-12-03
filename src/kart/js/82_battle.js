@@ -233,13 +233,18 @@ const Battle = {
   },
 };
 // バトルの くじ：ころころ玉が いちばん出やすい。下の順位ほど ねらいぼし・バリアが出やすい（r: 0 = 1位、1 = 最下位）
+// 道にそって進む「そよかぜの はね」と、順位で決まる「ざあざあぐも」は バトルでは出さない
+const BATTLE_ITEMS = ['dash', 'dash3', 'ball', 'triple', 'trap', 'candy', 'star', 'barrier'];
 function battleDrawItem(k) {
   const n = Race.karts.length, r = n > 1 ? (k.rank - 1) / (n - 1) : 0;
-  const o = { dash: 0.12, ball: 0.42 - 0.08 * r, trap: 0.2 - 0.06 * r, star: k.rank === 1 ? 0 : 0.08 + 0.12 * r, barrier: 0.08 + 0.1 * r };
+  const o = {
+    dash: 0.08, dash3: 0.04 * r, ball: 0.34 - 0.08 * r, triple: 0.08 + 0.06 * r, trap: 0.16 - 0.05 * r,
+    candy: 0.06, star: k.rank === 1 ? 0 : 0.07 + 0.1 * r, barrier: 0.07 + 0.08 * r,
+  };
   let sum = 0;
-  for (const key of ITEM_KEYS) sum += o[key];
+  for (const key of BATTLE_ITEMS) sum += o[key];
   let x = Race.rng() * sum;
-  for (const key of ITEM_KEYS) { x -= o[key]; if (x <= 0) return key; }
+  for (const key of BATTLE_ITEMS) { if (o[key] <= 0) continue; x -= o[key]; if (x <= 0) return key; }
   return 'ball';
 }
 // '#ff9a4a' → [r, g, b]（0〜1）

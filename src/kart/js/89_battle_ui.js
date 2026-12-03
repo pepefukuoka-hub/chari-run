@@ -343,30 +343,31 @@ function battleEvent(e) {
 
 // ---------------- けっか ----------------
 function drawBattleResults(W, H, fs, small) {
-  const S = Input.safe, P = Race.player, B = Battle;
+  const P = Race.player, B = Battle;
   hud.fillStyle = 'rgba(20,30,60,.35)'; hud.fillRect(0, 0, W, H);
-  const pw = Math.min(480, W * 0.58), x0 = S.l + 16 + Math.max(0, (W - S.l - S.r - 32 - pw - Math.min(260, W * 0.3)) / 2);
-  txt('バトルの けっか', x0 + pw / 2, S.t + 24, fs * 1.3, '#ffd166', 'center');
-  const rh = small ? (H - S.t - S.b - 60) / 8 : 34, y0 = S.t + 44;
+  // 並べ方は レースの結果と同じ（90_game.js の resultsLayout。表彰台も同じ場所に映る）
+  const Lo = resultsLayout(W, H, fs, small);
+  const { x0, pw, rh, y0 } = Lo;
+  txtFit('バトルの けっか（' + BATTLE_RULES[B.rule].name + '）', x0 + pw / 2, y0 - 20, fs * 1.2, pw, '#ffd166', 'center');
   const arr = Race.karts.slice().sort((a, b) => a.rank - b.rank);
+  const score = (k) => (B.rule === 0 ? (k.bOut ? fmtClock(k.bOutT) + ' で アウト' : 'ふうせん ' + k.bal + 'こ') : 'かけら ' + k.kira + 'こ');
   arr.forEach((k, i) => {
     if (Game.stT < i * 0.08) return;
-    const y = y0 + i * rh, me = k === P;
-    panel(x0, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
-    const c = me ? '#22305a' : '#fff', st = me ? null : undefined;
-    txt(k.bPlace + 'い', x0 + 12, y + rh / 2 - 1, fs * 0.9, c, 'left', st);
-    hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(x0 + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
-    txt((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, x0 + 78, y + rh / 2 - 1, fs * 0.85, c, 'left', st);
-    let sc;
-    if (B.rule === 0) sc = k.bOut ? fmtClock(k.bOutT) + ' で アウト' : 'ふうせん ' + k.bal + 'こ';
-    else sc = 'かけら ' + k.kira + 'こ';
-    txt(sc, x0 + pw - 12, y + rh / 2 - 1, fs * 0.8, c, 'right', st);
+    const sl = (1 - smooth(clamp((Game.stT - i * 0.08) / 0.25, 0, 1))) * 40;
+    hud.globalAlpha = clamp((Game.stT - i * 0.08) * 5, 0, 1);
+    const y = y0 + i * rh, me = k === P, xx = x0 + sl;
+    panel(xx, y, pw, rh - 3, 10, me ? 'rgba(255,209,102,.95)' : 'rgba(30,50,100,.55)', me ? '#fff' : 'rgba(255,255,255,.3)');
+    const c = me ? '#22305a' : '#fff', st = me ? null : undefined, fz = Math.min(fs * 0.85, rh * 0.5);
+    txt(k.bPlace + 'い', xx + 12, y + rh / 2 - 1, Math.min(fs * 0.9, rh * 0.55), c, 'left', st);
+    hud.fillStyle = k.ch.ui; hud.beginPath(); hud.arc(xx + 62, y + rh / 2 - 1, rh * 0.25, 0, TAU); hud.fill();
+    txtFit((Race.net && k.human >= 0 ? (k.human + 1) + 'P ' : '') + k.ch.name, xx + 78, y + rh / 2 - 1, fz, pw - 78 - fs * 6.4, c, 'left', st);
+    txt(score(k), xx + pw - 12, y + rh / 2 - 1, fz * 0.95, c, 'right', st);
+    hud.globalAlpha = 1;
   });
-  const mx = x0 + pw + 20 + Math.min(260, W * 0.3) / 2;
   const msg = P.bPlace === 1 ? (B.winner === P.id ? 'やったね！ かち！' : 'ひきわけ！') : P.bPlace <= 3 ? P.bPlace + 'い！ おしい！' : 'つぎは かとう！';
-  txt(msg, mx, S.t + 70, fs * 1.0, '#fff', 'center');
-  txt(BATTLE_RULES[B.rule].name, mx, S.t + 44, fs * 0.7, '#ffd166', 'center');
-  drawMenu(Race.net ? netResultsMenu() : MENUS.results, mx, S.t + 130, Math.min(240, W * 0.28), fs * 0.85);
+  txtFit(msg, Lo.mx, Lo.msgY, fs * 1.0, Lo.cw, '#fff', 'center');
+  drawPodiumLabels(podiumChars(), arr.slice(0, 3).map(score), fs);
+  drawMenu(Race.net ? netResultsMenu() : MENUS.results, Lo.mx, Lo.menuY, Lo.menuW, fs * 0.85);
 }
 
 // ---------------- 3D：ふうせん と ほしのかけら ----------------
@@ -395,6 +396,7 @@ function drawBattleWorld(t) {
   buildBattleModels();
   const B = Battle;
   if (B.rule === 0) {
+    const view = battleViewKart();
     for (const k of Race.karts) {
       if (k.bOut || k.bal <= 0) continue;
       // 当たった直後は 点める（カートと同じ）
@@ -403,11 +405,15 @@ function drawBattleWorld(t) {
       const fx = Math.sin(p[3]), fz = Math.cos(p[3]), rx = -fz, rz = fx;
       const c = hexToRgb(k.ch.ui);
       _btint[0] = c[0] * 1.1; _btint[1] = c[1] * 1.1; _btint[2] = c[2] * 1.1;
+      // カメラが追っているカートは、まうしろの見通しを ふさがないよう 小さく 左右へ広げる
+      const mine = k === view && (Game.state === 'race' || Game.state === 'pause');
+      const sc = mine ? 0.55 : 1, spread = mine ? 1.05 : 0.75, back = mine ? 0.5 : 1.05, hy = mine ? 1.45 : 2.0;
       for (let i = 0; i < k.bal; i++) {
-        const side = (i - (k.bal - 1) / 2) * 0.75;
+        let side = (i - (k.bal - 1) / 2) * spread;
+        if (mine && k.bal === 1) side = 0.9;
         const bob = Math.sin(t * 2.4 + i * 1.7 + k.id) * 0.1;
-        const bx = p[0] - fx * 1.05 + rx * side, bz = p[2] - fz * 1.05 + rz * side, by = p[1] + 2.0 + bob + Math.abs(side) * -0.15;
-        drawMesh(BattleModels.balloon, Tt(bx, by, bz, 1, 1, 1, t * 0.5 + i, Math.sin(t * 1.7 + i) * 0.12, side * 0.2), _btint);
+        const bx = p[0] - fx * back + rx * side, bz = p[2] - fz * back + rz * side, by = p[1] + hy + bob + Math.abs(side) * -0.15;
+        drawMesh(BattleModels.balloon, Tt(bx, by, bz, sc, sc, sc, t * 0.5 + i, Math.sin(t * 1.7 + i) * 0.12, side * 0.2), _btint);
         // ひも（カートのうしろから ふうせんの下へ）
         const ax = p[0] - fx * 0.75, ay = p[1] + 0.75, az = p[2] - fz * 0.75;
         drawMesh(BattleModels.string, alignY([ax, ay, az], [bx - ax, by - ay, bz - az], 1, Math.hypot(bx - ax, by - ay, bz - az), 1));

@@ -22,10 +22,11 @@ const CLASSES = [
   { id: 2, name: 'あらし', sub: 'はやい', top: 26.5, cpu: 1.0, cpuCorner: 1.03 },
 ];
 // 重さ：軽い（加速・曲がりやすさ ◎、最高速・押し合い △）／ふつう／重い（その逆）
+// ひとり走りのタイムの差が 1% くらいに収まるようにしてある（軽い人は 当てられたあとの立ちなおりが はやい）
 const WEIGHT = [
-  { name: 'かるい', acc: 1.16, top: 0.975, hand: 1.1, mass: 1.0 },
+  { name: 'かるい', acc: 1.18, top: 0.997, hand: 1.1, mass: 1.0 },
   { name: 'ふつう', acc: 1.0, top: 1.0, hand: 1.0, mass: 1.35 },
-  { name: 'おもい', acc: 0.86, top: 1.022, hand: 0.92, mass: 1.75 },
+  { name: 'おもい', acc: 0.85, top: 1.004, hand: 0.92, mass: 1.75 },
 ];
 const SURF_MUL = [1, 0.97, 0.56, 0.5, 1, 1, 1]; // 道・縁石・草・砂・加速板・ジャンプ台・氷
 // 氷の上：横すべりが残りやすく（ix/iz のへり方がゆっくり）、加速が弱い
@@ -57,7 +58,7 @@ function remoteController(buf) {
 function makeKart(id, charId, ctrl) {
   const ch = CHARS[charId];
   return {
-    id, charId, ch, wt: WEIGHT[ch.weight], ctrl, inp: makeKartInput(),
+    id, charId, ch, wt: kartStats(ch), ctrl, inp: makeKartInput(),
     prevDrift: false, prevItem: false,
     x: 0, y: 0, z: 0, yaw: 0, spd: 0, vy: 0, ix: 0, iz: 0,
     grounded: true, airT: 0, gnd: { y: 0, nx: 0, ny: 1, nz: 0, surf: 0, i: 0, d: 0, onRoad: true, ramp: null },
@@ -67,6 +68,9 @@ function makeKart(id, charId, ctrl) {
     drift: 0, driftT: 0, driftLv: 0,
     boostT: 0, boostK: 1, spinT: 0, spinA: 0, starT: 0, stallT: 0, squash: 1,
     item: null, itemN: 0, roll: 0, rollItem: null, hitCool: 0,
+    holdT: 0,              // アイテムを うしろに持っている時間（0 = 持っていない）
+    orbitOn: 0,            // みつごだまを まわりに出している
+    rainT: 0, candyT: 0, warpT: 0, // ざあざあぐもで おそい／わたあめが ついている（見た目は本人だけ）／そよかぜのはねで とんだ直後
     // 周回
     ti: 0, prog: 0, lap: 1, lapStart: 0, lapTimes: [], finished: false, finishT: 0, rank: 1, wrongT: 0, safeI: 0,
     rescue: null, stuckT: 0,
@@ -81,7 +85,8 @@ function makeKart(id, charId, ctrl) {
 const _g = { y: 0, nx: 0, ny: 1, nz: 0, surf: 0, i: 0, d: 0, onRoad: false, ramp: null };
 const _l2 = { d: 0, u: 0 };
 
-function kartTop(k) { return Race.cls.top * k.wt.top * (k.ctrl.kind === 'cpu' ? k.ai.speedK : 1); }
+function kartTop(k) { return Race.cls.top * k.wt.top * (k.ctrl.kind === 'cpu' ? k.ai.speedK : 1) * (k.rainT > 0 ? RAIN_SLOW : 1); }
+const RAIN_SLOW = 0.8; // ざあざあぐもの雨の中の 最高速の倍率
 
 function kartStep(k, dt) {
   if (k.rescue) { rescueStep(k, dt); return; }
@@ -93,22 +98,37 @@ function kartStep(k, dt) {
   if (k.boostT > 0) k.boostT -= dt;
   if (k.starT > 0) k.starT -= dt;
   if (k.stallT > 0) k.stallT -= dt;
+  if (k.rainT > 0) k.rainT -= dt;
+  if (k.candyT > 0) k.candyT -= dt;
+  if (k.warpT > 0) k.warpT -= dt;
   const fx = Math.sin(k.yaw), fz = Math.cos(k.yaw);
   const spin = k.spinT > 0;
   if (spin) { k.spinT -= dt; k.spinA += dt * 14 * Math.min(1, k.spinT + 0.3); }
   else k.spinA = 0;
 
   // ---- アイテム ----
-  if (itemPress && !spin) useItem(k);
+  // ころころ玉・ぷにぷにトラップ・わたあめは、押しっぱなしで うしろに持てる（うしろから来た物を ふせぐ）。はなすと使う
+  if (!spin) {
+    if (itemPress && k.item && !k.roll) {
+      if (ITEM_HOLD[k.item] && !k.holdT) k.holdT = dt;
+      else if (!k.holdT) useItem(k);
+    }
+    if (k.holdT > 0 && !itemPress) {
+      if (!k.item || !ITEM_HOLD[k.item]) k.holdT = 0;
+      else if (inp.item) k.holdT += dt;
+      else { k.holdT = 0; useItem(k); }
+    }
+  }
 
   // ---- 速さ ----
   const top = kartTop(k) * (k.ctrl.kind === 'cpu' ? k.ai.rubber : 1);
-  const surfK = k.boostT > 0 && k.surf >= 2 && k.surf <= 3 ? 0.95 : SURF_MUL[k.surf];
+  const surfK = k.boostT > 0 && k.surf >= 2 && k.surf <= 3 ? 0.95 : 1 - (1 - SURF_MUL[k.surf]) * wt.off;
   let target = top * (k.grounded ? surfK : 1);
   if (k.starT > 0) target *= 1.1;
   if (k.boostT > 0) target = Math.max(target, top * 1.36 * k.boostK);
   const canDrive = !spin && k.stallT <= 0 && Race.state === 'race' || (Race.state === 'finish' && !spin);
   const onIce = k.grounded && k.surf === SURF.ICE;
+  const iceK = wt.sp === 'ice' ? 0.35 : 1; // ゆきだるん：氷で すべりにくい
   const offK = k.surf >= 2 && k.surf !== SURF.ICE; // 草・砂など（氷は のぞく）
   if (canDrive && k.grounded) {
     if (inp.brake && !(inp.accel > 0 && k.drift)) {
@@ -119,7 +139,7 @@ function kartStep(k, dt) {
       if (k.spd < 0) k.spd += 30 * dt;
       if (k.spd < target) {
         const f = clamp(k.spd / target, 0, 1);
-        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt * (onIce ? ICE.acc : 1));
+        k.spd = Math.min(target, k.spd + (k.boostT > 0 ? 70 : 24 * wt.acc * Math.pow(1 - f, 0.6) + 1.5) * a * dt * (onIce && wt.sp !== 'ice' ? ICE.acc : 1));
       } else k.spd = approach(k.spd, target, (offK ? 26 : 9) * dt);
     } else {
       k.spd = approach(k.spd, 0, (offK ? 14 : onIce ? 3 : 6) * dt);
@@ -140,7 +160,7 @@ function kartStep(k, dt) {
     // ドリフト中：曲がる向きは決まっていて、ハンドルで強さだけ変わる（内へ切ると きつく、外へ切ると ゆるく）
     const into = clamp(k.st * k.drift, -1, 1);
     yawRate = k.drift * (1.3 + 0.8 * into) * wt.hand;
-    k.driftT += dt * (0.75 + 0.6 * Math.max(0, into)) * (k.grounded ? 1 : 0.3);
+    k.driftT += dt * (0.75 + 0.6 * Math.max(0, into)) * (k.grounded ? 1 : 0.3) * (wt.sp === 'spark' ? 1.22 : 1); // ころん：火花が はやい
     const lv = k.driftT > KART.DRIFT2 ? 2 : k.driftT > KART.DRIFT1 ? 1 : 0;
     if (lv > k.driftLv) { k.driftLv = lv; if (k === Race.player) Sound.play(lv === 2 ? 'spark2' : 'spark1'); }
     // 離したらミニターボ。遅くなりすぎ・当てられたら おしまい
@@ -155,7 +175,7 @@ function kartStep(k, dt) {
   k.yaw = angDiff(0, k.yaw);
   // 氷：向きを変えても、前の向きの勢いが横すべりとして残る
   if (onIce && !spin) {
-    const keep = ICE.keep * k.spd;
+    const keep = ICE.keep * iceK * k.spd;
     k.ix += (Math.sin(yaw0) - Math.sin(k.yaw)) * keep;
     k.iz += (Math.cos(yaw0) - Math.cos(k.yaw)) * keep;
   }
@@ -176,7 +196,7 @@ function kartStep(k, dt) {
   const rx = -nfz, rz = nfx;
   k.x += (nfx * k.spd + rx * slip + k.ix) * dt;
   k.z += (nfz * k.spd + rz * slip + k.iz) * dt;
-  const dec = Math.exp(-(onIce ? ICE.decay : k.grounded ? 4 : 0.6) * dt);
+  const dec = Math.exp(-(onIce ? ICE.decay / iceK : k.grounded ? 4 : 0.6) * dt);
   k.ix *= dec; k.iz *= dec;
 
   // ---- 地面 ----
@@ -201,7 +221,8 @@ function kartStep(k, dt) {
     }
   } else {
     k.airT += dt;
-    k.vy -= KART.G * dt * Track.grav[k.ti];
+    // わたぐも：落ちるときは ふんわり（上がるときは ふつう）
+    k.vy -= KART.G * dt * Track.grav[k.ti] * (wt.sp === 'float' && k.vy < 0 ? 0.72 : 1);
     k.y += k.vy * dt;
     if (g && k.y <= gy && k.y > gy - 2.5) {
       // 着地
@@ -216,7 +237,7 @@ function kartStep(k, dt) {
         if (inp.drift && dir && sp > 8 && !spin) { k.drift = dir; k.driftT = 0; k.driftLv = 0; }
       }
       if (k.onRamp === 'air') {
-        if (k.trick) { k.boostT = Math.max(k.boostT, 0.6); k.boostK = 0.9; if (k === Race.player) Sound.play('turbo', 0.6); }
+        if (k.trick) { k.boostT = Math.max(k.boostT, wt.sp === 'trick' ? 1.15 : 0.6); k.boostK = wt.sp === 'trick' ? 1 : 0.9; if (k === Race.player) Sound.play('turbo', 0.6); }
         k.onRamp = null; k.trick = 0;
       }
       k.airT = 0;
@@ -279,11 +300,13 @@ function wallCollide(k) {
       bounce(k, nx, nz, 0.45);
     }
   }
+  // 飾りがあとから足した当たる物に 高さ（c.y）を入れる（最初の 1 回だけ。40_track.js）
+  Track.fixColliders();
   for (const c of Track.colliders) {
     const dx = k.x - c.x, dz = k.z - c.z;
     const rr = c.r + 0.85;
-    // 高さ c.y のある物（コースの定義の物）は、その高さのまわりだけ当たる
-    if (dx * dx + dz * dz < rr * rr && (c.y === undefined ? k.y < -99 + c.h + 50 : k.y > c.y - 2 && k.y < c.y + c.h)) {
+    // その物の高さのまわりだけ当たる（ジャンプで上を とびこえられる・下の島の物には当たらない）
+    if (dx * dx + dz * dz < rr * rr && k.y > c.y - 2 && k.y < c.y + c.h) {
       const d = Math.hypot(dx, dz) || 1;
       const nx = dx / d, nz = dz / d;
       k.x = c.x + nx * rr; k.z = c.z + nz * rr;
@@ -354,7 +377,8 @@ function kartsCollide(list) {
         const ja = j / ma, jb = j / mb;
         A.ix -= nx * ja; A.iz -= nz * ja;
         B.ix += nx * jb; B.iz += nz * jb;
-        A.spd *= 0.985; B.spd *= 0.985;
+        if (A.wt.sp !== 'heavy') A.spd *= 0.985;
+        if (B.wt.sp !== 'heavy') B.spd *= 0.985;
         if (-rel > 3 && (A === Race.player || B === Race.player)) Sound.play('bump', clamp(-rel / 12, 0.3, 1));
         A.squash = B.squash = 0.92;
       }
@@ -367,7 +391,10 @@ function kartsCollide(list) {
 // 当てられてスピン（バリア中は平気）
 function spinOut(k, dur, by) {
   if (k.starT > 0 || k.spinT > 0 || k.rescue || k.hitCool > 0) return false;
+  if (k.wt.sp === 'fluffy') dur *= 0.6; // もこもこ：すぐ立ちなおる
   k.spinT = dur; k.hitCool = dur + 0.6;
+  // うしろに持っていた物は 落とす
+  if (k.holdT > 0) { k.holdT = 0; dropHeld(k); }
   if (k.drift) endDrift(k, false);
   k.boostT = 0;
   k.spd *= 0.55;
@@ -382,6 +409,8 @@ function startRescue(k) {
   k.rescue = { t: 0, i: Track.wrap(k.safeI - 4) };
   if (k.drift) endDrift(k, false);
   k.spd = 0; k.boostT = 0; k.ix = k.iz = 0;
+  if (k.holdT > 0) { k.holdT = 0; dropHeld(k); }
+  if (k.orbitOn) clearOrbit(k);
   if (k === Race.player) Sound.play('fall');
 }
 function rescueStep(k, dt) {

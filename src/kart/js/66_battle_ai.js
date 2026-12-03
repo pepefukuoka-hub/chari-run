@@ -255,7 +255,7 @@ function battlePlan(k, SK) {
     if (d < nd) { nd = d; near = o; }
   }
   const has = k.item && !k.roll;
-  const atk = has && (k.item === 'ball' || k.item === 'star');
+  const atk = has && (k.item === 'ball' || k.item === 'star' || k.item === 'triple' || k.item === 'candy');
   let goal = 4, tx = k.x, tz = k.z, tgt = -1;
   // にげる：ふうせん のこり 1 こで、近くに アイテムを持った相手
   let threat = null;
@@ -263,7 +263,7 @@ function battlePlan(k, SK) {
     for (const o of K) {
       if (o === k || o.bOut || !o.item || o.roll) continue;
       const d = Math.hypot(o.x - k.x, o.z - k.z);
-      if (d < 18 && (o.item === 'ball' || o.item === 'star')) { threat = o; break; }
+      if (d < 18 && (o.item === 'ball' || o.item === 'star' || o.item === 'triple')) { threat = o; break; }
     }
   }
   if (threat && Race.rng() < SK.flee) {
@@ -278,7 +278,7 @@ function battlePlan(k, SK) {
       if (s > bs) { bs = s; best = i; }
     }
     if (best >= 0) { tx = N.X[best]; tz = N.Z[best]; }
-  } else if (has && near && (atk ? nd < SK.range + 25 : k.item !== 'dash')) {
+  } else if (has && near && (atk ? nd < SK.range + 25 : k.item !== 'dash' && k.item !== 'dash3')) {
     // 玉・ねらいぼしは 追いかけて当てる。わな・バリアも 近くへ（わなは うしろに置く、バリアは ぶつかる）
     goal = 1; tgt = near.id; tx = near.x; tz = near.z;
   } else {
@@ -344,9 +344,12 @@ function battleAiItem(k, SK, dt) {
   switch (k.item) {
     // 前の相手に まっすぐ投げる。長く持っていたら だいたいの向きでも
     case 'ball': use = (!!front && arenaLOS(k.x, k.z, front.x, front.z, 0)) || (A.bHold > 6 && clear(14) && Race.rng() < 0.05); break;
+    case 'candy': use = !!front; break;
+    // みつごだま：1回目は まわりに回す（守り）。2回目からは 前の相手へ投げる
+    case 'triple': use = !k.orbitOn || (!!front && arenaLOS(k.x, k.z, front.x, front.z, 0)); break;
     case 'star': use = k.rank > 1 ? true : !!front; break;
     case 'trap': use = !!back || A.bHold > 5; break;
-    case 'dash': use = Math.abs(angDiff(k.yaw, Math.atan2(A.bTx - k.x, A.bTz - k.z))) < 0.3 && arenaLOS(k.x, k.z, k.x + fx * 20, k.z + fz * 20, 1.2) && (A.bGoal !== 0 || A.bHold > 3); break;
+    case 'dash': case 'dash3': use = Math.abs(angDiff(k.yaw, Math.atan2(A.bTx - k.x, A.bTz - k.z))) < 0.3 && arenaLOS(k.x, k.z, k.x + fx * 20, k.z + fz * 20, 1.2) && (A.bGoal !== 0 || A.bHold > 3); break;
     case 'barrier': {
       // 相手が近い（ぶつかって スピンさせる）・飛んでくる物がある
       let danger = A.bHold > 8;
@@ -355,6 +358,7 @@ function battleAiItem(k, SK, dt) {
       use = danger;
       break;
     }
+    default: use = A.bHold > 3; // ほかの物（バトルでは出ないはず）は 少し待って使う
   }
   if (use) { I.item = true; A.bHold = 0; }
 }
